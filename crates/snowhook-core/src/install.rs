@@ -10,6 +10,7 @@ use tempfile::NamedTempFile;
 use crate::config::{Config, HookName};
 use crate::error::{Error, Result};
 use crate::git::Repo;
+use crate::migrate::husky;
 
 const MARKER: &str = "# Managed by Snowhook.";
 const FOLDER_NOTE: &str = "# Also looks in: ";
@@ -67,12 +68,19 @@ pub struct Plan {
     folders: BTreeSet<String>,
     wanted: Vec<Wanted>,
     conflicts: Vec<HookName>,
+    /// The hooks folder that Husky gave to Git, when the project does not use Husky any more.
+    husky_folder: Option<PathBuf>,
 }
 
 impl Plan {
     /// `dir` is the folder the person ran `install` from.
     pub fn new(repo: &Repo, config: &Config, dir: &Path) -> Result<Self> {
-        let hooks_dir = own_hooks_dir(repo)?;
+        let husky_folder = abandoned_husky_folder(repo)?;
+        let hooks_dir = match &husky_folder {
+            Some(_) => repo.common_dir()?.join("hooks"),
+            None => repo.hooks_dir()?,
+        };
+        check_is_own(repo, &hooks_dir)?;
         let wanted: Vec<_> = HookName::ALL
             .iter()
             .map(|name| Wanted {
@@ -97,7 +105,13 @@ impl Plan {
             hooks_dir,
             wanted,
             conflicts,
+            husky_folder,
         })
+    }
+
+    /// The folder where Git looks for hooks because of Husky. [`Plan::apply`] ends that.
+    pub fn husky_folder(&self) -> Option<&Path> {
+        self.husky_folder.as_deref()
     }
 
     pub fn hooks_dir(&self) -> &Path {
@@ -168,12 +182,27 @@ impl Plan {
 
     /// Conflicting hooks are backed up and replaced only when `replace` says so.
     pub fn apply(&self, replace: impl Fn(HookName) -> bool) -> Result<Vec<(HookName, Action)>> {
-        self.write(replace, true)
+        let actions = self.write(replace, true)?;
+        if self.husky_folder.is_some() {
+            // Last, so that there is no moment without hooks.
+            let settings = self.repo.hooks_path_settings();
+            let scopes: BTreeSet<_> = settings.into_iter().map(|(scope, _)| scope).collect();
+            for scope in scopes {
+                self.repo.unset_hooks_path(&scope)?;
+            }
+        }
+        Ok(actions)
     }
 
     /// Installs what is missing, and removes and replaces nothing. Other worktrees use the same
     /// hooks folder, and their config may have more hooks than this one.
     pub fn add(&self) -> Result<Vec<(HookName, Action)>> {
+        if let Some(folder) = &self.husky_folder {
+            return Err(Error::new(format!(
+                "Git still looks for hooks in {}, which Husky set. Run `snowhook install` to change that",
+                folder.display()
+            )));
+        }
         self.write(|_| false, false)
     }
 
@@ -220,7 +249,8 @@ pub fn is_ci() -> bool {
 
 /// Removes every hook Snowhook wrote and restores the newest backup of each.
 pub fn uninstall(repo: &Repo) -> Result<Vec<(HookName, Action)>> {
-    let hooks_dir = own_hooks_dir(repo)?;
+    let hooks_dir = repo.hooks_dir()?;
+    check_is_own(repo, &hooks_dir)?;
     let _lock = lock(repo)?;
     let mut actions = Vec::new();
     for hook in HookName::ALL {
@@ -413,11 +443,45 @@ fn cannot(verb: &str, path: &Path, error: &io::Error) -> Error {
     Error::new(format!("cannot {verb} {}: {error}", path.display()))
 }
 
-/// The hooks folder, unless other repositories may share it.
-fn own_hooks_dir(repo: &Repo) -> Result<PathBuf> {
-    let hooks_dir = repo.hooks_dir()?;
+/// The hooks folder that Husky gave to Git in this clone, if the project does not use Husky any
+/// more. While it does, its folder may hold the person's own scripts, so nothing may change.
+fn abandoned_husky_folder(repo: &Repo) -> Result<Option<PathBuf>> {
+    let settings = repo.hooks_path_settings();
+    let is_ours = |scope: &str| matches!(scope, "local" | "worktree");
+    if !settings.last().is_some_and(|(scope, _)| is_ours(scope)) {
+        return Ok(None);
+    }
+    let folder = repo.hooks_dir()?;
+    let base = match folder.parent() {
+        Some(parent) if folder.ends_with("_") => parent,
+        _ => &folder,
+    };
+    let has_husky = |name: &str| base.join("_").join(name).is_file();
+    if !base.ends_with(".husky") && !has_husky("husky.sh") && !has_husky("h") {
+        return Ok(None);
+    }
+    if husky::is_used(repo)? {
+        return Err(Error::new(format!(
+            "Git uses the hooks folder of Husky, {}, and package.json still lists Husky. Nothing was changed.\n\
+             Run `snowhook migrate` to see how to move its hooks to Snowhook.",
+            folder.display()
+        )));
+    }
+    if settings.iter().any(|(scope, _)| !is_ours(scope)) {
+        return Err(Error::new(format!(
+            "Git still uses the hooks folder of Husky, {}, and your own Git settings name another one. Nothing was changed.\n\
+             See where core.hooksPath is set, and remove what you do not need:\n\
+             \n    git config --show-origin --get-all core.hooksPath",
+            folder.display()
+        )));
+    }
+    Ok(Some(folder))
+}
+
+/// Fails when other repositories may share the hooks folder.
+fn check_is_own(repo: &Repo, hooks_dir: &Path) -> Result<()> {
     let common_dir = repo.common_dir()?;
-    let hooks = resolve(&hooks_dir);
+    let hooks = resolve(hooks_dir);
     let contains_hooks = |folder: &Path| hooks.starts_with(resolve(folder));
     let problem = if repo.hooks_path_is_global() {
         "which your Git settings use for every repository"
@@ -428,7 +492,7 @@ fn own_hooks_dir(repo: &Repo) -> Result<PathBuf> {
             .iter()
             .any(|folder| contains_hooks(folder))
     {
-        return Ok(hooks_dir);
+        return Ok(());
     } else {
         "which is outside this repository"
     };

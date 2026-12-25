@@ -70,9 +70,9 @@ enum Command {
     Pr(pr::Args),
     /// Find out why hooks do not run, and how to fix it
     Doctor,
-    /// Move a cargo-husky setup to Snowhook. Only shows the result unless --write is given
+    /// Move a Husky or cargo-husky setup to Snowhook. Only shows the result unless --write is given
     Migrate {
-        /// Write snowhook.toml
+        /// Write snowhook.toml, and take the old tool out of package.json or Cargo.toml
         #[arg(long)]
         write: bool,
     },
@@ -165,6 +165,12 @@ fn install(force: bool) -> Result<bool> {
         )));
     }
     let actions = plan.apply(|hook| replace.contains(&hook))?;
+    if let Some(folder) = plan.husky_folder() {
+        println!(
+            "Git looked for hooks in {}, which Husky set. The setting, core.hooksPath, was removed.",
+            folder.display()
+        );
+    }
     if actions.is_empty() {
         println!("snowhook.toml has no hooks, so there is nothing to install.");
     }
