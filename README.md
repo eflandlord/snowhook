@@ -170,6 +170,15 @@ The Python package has [`validate_title` and `validate_pr`](packages/python/READ
 
 ## Work on Snowhook
 
-`cargo test --workspace` runs the Rust tests. [Releasing](docs/releasing.md) describes how a new version is published.
+`cargo test --workspace` runs the Rust tests. To use Snowhook's hooks on this repository, run this once:
+
+```bash
+cargo install --locked --path crates/snowhook
+snowhook install
+```
+
+The hooks for the Python and npm packages need [uv](https://docs.astral.sh/uv/) and `npm ci` in `packages/npm`. They run only when you change those packages.
+
+[Releasing](docs/releasing.md) describes how a new version is published.
 
 Snowhook is available under the [Apache License 2.0](LICENSE).

@@ -1,0 +1,34 @@
+# Snowhook checks its own repository. Run `snowhook install` after adding or removing a hook.
+
+[[hooks.pre-commit.commands]]
+name = "rustfmt"
+run = "cargo fmt --all -- --check"
+glob = "**/*.rs"
+
+[[hooks.pre-commit.commands]]
+name = "ruff check"
+run = "uvx ruff check --force-exclude {staged_files}"
+glob = "**/*.{py,pyi}"
+cwd = "packages/python"
+
+[[hooks.pre-commit.commands]]
+name = "ruff format"
+run = "uvx ruff format --check --force-exclude {staged_files}"
+glob = "**/*.{py,pyi}"
+cwd = "packages/python"
+
+[[hooks.pre-commit.commands]]
+name = "prettier"
+run = "npx prettier --check --ignore-unknown {staged_files}"
+cwd = "packages/npm"
+
+[[hooks.pre-push.commands]]
+name = "clippy"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
+glob = ["**/*.rs", "**/Cargo.toml", "**/Cargo.lock"]
+
+[messages]
+
+[pr.body]
+enabled = true
+required_sections = ["Summary", "How to check it"]

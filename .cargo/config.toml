@@ -1,0 +1,3 @@
+[env]
+# snowhook-auto is part of this workspace. Without this, building it would install hooks here.
+SNOWHOOK = "0"
