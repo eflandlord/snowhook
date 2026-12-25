@@ -1,12 +1,13 @@
 //! Reads a cargo-husky setup.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::Deserialize;
-use toml_edit::{DocumentMut, Item, TableLike};
+use toml_edit::{Document, Item, Table, TableLike};
 
 use super::{Carried, Edit, Found, shown};
 use crate::config::HookName;
@@ -63,7 +64,7 @@ pub(super) fn read(repo: &Repo) -> Result<Found> {
             places.push(shown(path));
         }
         match without_package(&text, &setup.names) {
-            Some(text) => found.edits.push(Edit {
+            Ok(text) => found.edits.push(Edit {
                 path: path.clone(),
                 changes: places
                     .iter()
@@ -71,9 +72,11 @@ pub(super) fn read(repo: &Repo) -> Result<Found> {
                     .collect(),
                 text,
             }),
-            None => found.notes.extend(places.iter().map(|place| {
-                format!("remove {PACKAGE} from {place} by hand, because a feature needs it")
-            })),
+            Err(reason) => found.notes.extend(
+                places
+                    .iter()
+                    .map(|place| format!("remove {PACKAGE} from {place} by hand, {reason}")),
+            ),
         }
     }
     if repo.root.join("Cargo.lock").is_file() {
@@ -84,30 +87,117 @@ pub(super) fn read(repo: &Repo) -> Result<Found> {
     Ok(found)
 }
 
-/// The manifest without cargo-husky, or `None` when a feature names it.
-fn without_package(text: &str, names: &BTreeSet<String>) -> Option<String> {
-    let has_crlf = text.contains("\r\n");
-    let mut manifest: DocumentMut = text.replace("\r\n", "\n").parse().ok()?;
+/// The manifest without cargo-husky, or why a person has to do it. Only whole lines are cut, so
+/// that everything else stays as it is.
+fn without_package(text: &str, names: &BTreeSet<String>) -> std::result::Result<String, String> {
+    let unclear = || "because Snowhook cannot edit that line".to_owned();
+    let body = text.trim_start_matches('\u{feff}');
+    let manifest = Document::parse(body).map_err(|_| unclear())?;
     if feature_needs(&manifest, names) {
-        return None;
+        return Err("because a feature needs it".into());
     }
-    remove_package(manifest.as_table_mut(), names);
-    if let Some(workspace) = table_in(manifest.as_table_mut(), "workspace") {
-        remove_package(workspace, names);
+    let mut cuts = Vec::new();
+    for list in dependency_lists(&manifest) {
+        cut_package(body, list, names, &mut cuts).ok_or_else(unclear)?;
     }
-    if let Some(targets) = table_in(manifest.as_table_mut(), "target") {
-        for (_, target) in targets.iter_mut() {
-            if let Some(target) = target.as_table_like_mut() {
-                remove_package(target, names);
-            }
+    let shorter = without_ranges(body, cuts);
+    let is_gone = Document::parse(shorter.as_str()).is_ok_and(|manifest| {
+        dependency_lists(&manifest)
+            .into_iter()
+            .all(|list| packages_in(list, names).is_empty())
+    });
+    if !is_gone {
+        return Err(unclear());
+    }
+    Ok(format!("{}{shorter}", &text[..text.len() - body.len()]))
+}
+
+/// Notes the lines about cargo-husky in one list. `None` when they hold something else too.
+fn cut_package(
+    text: &str,
+    list: &Item,
+    names: &BTreeSet<String>,
+    cuts: &mut Vec<Range<usize>>,
+) -> Option<()> {
+    let packages = packages_in(list, names);
+    if packages.is_empty() {
+        return Some(());
+    }
+    let list = list.as_table()?;
+    let first = cuts.len();
+    for key in &packages {
+        cut_entry(text, list, key, cuts)?;
+    }
+    if list.iter().count() > packages.len() || list.is_implicit() || list.is_dotted() {
+        return Some(());
+    }
+    // The header goes too, unless someone wrote a comment for this list.
+    let header = whole_lines(text, list.span()?);
+    let last = cuts[first..].iter().map(|cut| cut.end).max()?;
+    let is_cut = |at: usize| cuts[first..].iter().any(|cut| cut.contains(&at));
+    let mut at = header.end;
+    while at < last {
+        let line = whole_lines(text, at..at);
+        if !is_cut(at) && !text[line.clone()].trim().is_empty() {
+            return Some(());
+        }
+        at = line.end;
+    }
+    let line_before = text[..header.start].lines().next_back().unwrap_or_default();
+    if !line_before.trim_start().starts_with('#') && !text[header.clone()].contains('#') {
+        cuts.push(header);
+    }
+    Some(())
+}
+
+/// `key = ...`, every `key.x = ...`, or `[list.key]` with its lines.
+fn cut_entry(text: &str, table: &Table, key: &str, cuts: &mut Vec<Range<usize>>) -> Option<()> {
+    let (key, item) = table.get_key_value(key)?;
+    let Some(inner) = item.as_table() else {
+        cuts.push(whole_lines(text, key.span()?.start..item.span()?.end));
+        return Some(());
+    };
+    if !inner.is_dotted() && !inner.is_implicit() {
+        cuts.push(whole_lines(text, inner.span()?));
+    }
+    inner
+        .iter()
+        .try_for_each(|(key, _)| cut_entry(text, inner, key, cuts))
+}
+
+fn whole_lines(text: &str, range: Range<usize>) -> Range<usize> {
+    let start = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
+    let end = text[range.end..].find('\n');
+    start..end.map_or(text.len(), |at| range.end + at + 1)
+}
+
+/// Where two empty lines would meet, one of them goes too.
+fn without_ranges(text: &str, mut cuts: Vec<Range<usize>>) -> String {
+    cuts.sort_by_key(|cut| cut.start);
+    let mut result = String::new();
+    let mut at = 0;
+    for (index, cut) in cuts.iter().enumerate() {
+        result.push_str(&text[at.min(cut.start)..cut.start]);
+        at = cut.end;
+        if cuts.get(index + 1).is_some_and(|next| next.start <= at) {
+            continue;
+        }
+        let before = result.trim_end_matches([' ', '\t', '\r', '\n']).len();
+        let is_after_empty_line = before == 0 || result[before..].matches('\n').count() > 1;
+        let next = whole_lines(text, at..at);
+        if !is_after_empty_line {
+            continue;
+        }
+        if at == text.len() {
+            let line = result.trim_end_matches('\n').trim_end_matches('\r').len();
+            let line = whole_lines(&result, line..line);
+            result.truncate(line.end);
+        } else if text[next.clone()].trim().is_empty() {
+            at = next.end;
         }
     }
-    let text = manifest.to_string();
-    Some(if has_crlf {
-        text.replace('\n', "\r\n")
-    } else {
-        text
-    })
+    result.push_str(&text[at..]);
+    result
 }
 
 const DEPENDENCIES: [&str; 5] = [
@@ -118,8 +208,28 @@ const DEPENDENCIES: [&str; 5] = [
     "build_dependencies",
 ];
 
-fn table_in<'a>(parent: &'a mut dyn TableLike, name: &str) -> Option<&'a mut dyn TableLike> {
-    parent.get_mut(name)?.as_table_like_mut()
+/// Every list of dependencies in a manifest: its own, those of a workspace and those of a target.
+fn dependency_lists(manifest: &Table) -> Vec<&Item> {
+    let targets = manifest.get("target").and_then(Item::as_table_like);
+    let targets = targets.into_iter().flat_map(TableLike::iter);
+    let owners = targets
+        .map(|(_, target)| target)
+        .chain(manifest.get("workspace"))
+        .filter_map(Item::as_table_like);
+    std::iter::once(manifest as &dyn TableLike)
+        .chain(owners)
+        .flat_map(|owner| DEPENDENCIES.map(|name| owner.get(name)))
+        .flatten()
+        .collect()
+}
+
+/// The keys in one list that stand for cargo-husky.
+fn packages_in<'a>(list: &'a Item, names: &BTreeSet<String>) -> Vec<&'a str> {
+    let entries = list.as_table_like().into_iter().flat_map(TableLike::iter);
+    entries
+        .filter(|(key, dependency)| is_package(key, dependency, names))
+        .map(|(key, _)| key)
+        .collect()
 }
 
 /// `names` are the names that packages of this workspace use for cargo-husky.
@@ -133,17 +243,10 @@ fn is_package(key: &str, dependency: &Item, names: &BTreeSet<String>) -> bool {
 }
 
 /// Whether a feature turns cargo-husky on, so that Cargo would reject the manifest without it.
-fn feature_needs(manifest: &DocumentMut, names: &BTreeSet<String>) -> bool {
-    let targets = manifest.get("target").and_then(Item::as_table_like);
-    let targets = targets.into_iter().flat_map(TableLike::iter);
-    let keys: BTreeSet<_> = std::iter::once(manifest.as_item())
-        .chain(targets.map(|(_, target)| target))
-        .flat_map(|owner| DEPENDENCIES.map(|name| owner.get(name)))
-        .flatten()
-        .filter_map(Item::as_table_like)
-        .flat_map(TableLike::iter)
-        .filter(|(key, dependency)| is_package(key, dependency, names))
-        .map(|(key, _)| key)
+fn feature_needs(manifest: &Table, names: &BTreeSet<String>) -> bool {
+    let keys: BTreeSet<_> = dependency_lists(manifest)
+        .into_iter()
+        .flat_map(|list| packages_in(list, names))
         .collect();
     let features = manifest.get("features").and_then(Item::as_table_like);
     features
@@ -156,31 +259,6 @@ fn feature_needs(manifest: &DocumentMut, names: &BTreeSet<String>) -> bool {
             let part = part.strip_prefix("dep:").unwrap_or(part);
             keys.contains(part.split(['/', '?']).next().unwrap_or_default())
         })
-}
-
-/// Removes cargo-husky from every list of dependencies in `owner`, and lists that are then empty.
-fn remove_package(owner: &mut dyn TableLike, names: &BTreeSet<String>) {
-    for name in DEPENDENCIES {
-        let Some(dependencies) = table_in(owner, name) else {
-            continue;
-        };
-        let keys: Vec<_> = dependencies
-            .iter()
-            .filter(|(key, dependency)| is_package(key, dependency, names))
-            .map(|(key, _)| key.to_owned())
-            .collect();
-        for key in &keys {
-            dependencies.remove(key);
-        }
-        let has_comment = owner
-            .get(name)
-            .and_then(Item::as_table)
-            .and_then(|table| table.decor().prefix()?.as_str())
-            .is_some_and(|prefix| prefix.contains('#'));
-        if !keys.is_empty() && !has_comment && table_in(owner, name).is_some_and(|t| t.is_empty()) {
-            owner.remove(name);
-        }
-    }
 }
 
 #[derive(Default)]
@@ -335,10 +413,10 @@ fn user_hooks(repo: &Repo, notes: &mut Vec<String>) -> Result<Vec<Carried>> {
                 run: format!("./{USER_HOOKS}/{name} {{hook_args}}"),
                 shell: true,
                 stages_files: hook == HookName::PreCommit
-                    && super::husky::stages_files(&super::read_text(
-                        repo,
-                        &Path::new(USER_HOOKS).join(&name),
-                    )?),
+                    && super::husky::stages_files(
+                        &super::read_text(repo, &Path::new(USER_HOOKS).join(&name))?,
+                        &BTreeMap::new(),
+                    ),
             }),
             None => notes.push(format!(
                 "{USER_HOOKS}/{name} is not a hook, so it was left out"

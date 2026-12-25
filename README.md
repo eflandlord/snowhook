@@ -152,8 +152,9 @@ Husky changes the Git setting `core.hooksPath` in every clone. `snowhook install
 Some things work differently:
 
 - To skip the hooks, use `SNOWHOOK=0` in place of `HUSKY=0`.
-- Snowhook does not run `~/.config/husky/init.sh`.
-- A `pre-commit` hook that stages files needs `stages_files = true`. `migrate` adds it when a script uses `lint-staged`, `pretty-quick` or `git add`.
+- Snowhook does not run `~/.config/husky/init.sh` or `~/.huskyrc`.
+- A script cannot ask questions in the terminal, so `exec < /dev/tty` fails.
+- A `pre-commit` hook that stages files needs `stages_files = true`. `migrate` adds it when a script uses a tool such as `lint-staged`, or `git add`.
 
 ## Move from cargo-husky
 

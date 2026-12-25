@@ -102,10 +102,10 @@ impl Doctor {
     }
 
     fn check_hooks(&mut self, plan: &Plan) -> Result<()> {
-        if let Some(folder) = plan.husky_folder() {
+        if let Some(old) = plan.old_husky() {
             let message = format!(
                 "Git still looks for hooks in {}, which Husky set, so Snowhook does not run",
-                folder.display()
+                old.hooks_dir.display()
             );
             self.problem(message, "Run `snowhook install` to remove that setting.");
             return Ok(());

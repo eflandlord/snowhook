@@ -119,12 +119,29 @@ impl Migration {
         })
     }
 
-    /// Writes the config first. If that fails, nothing else was changed.
+    /// Writes everything, or puts back what it had changed.
     pub fn write(&self, repo: &Repo) -> Result<()> {
-        write_config(repo, &self.config)?;
+        let mut originals = Vec::new();
         for edit in &self.edits {
             let path = repo.root.join(&edit.path);
-            fs::write(&path, &edit.text).map_err(|error| cannot("write", &path, &error))?;
+            let original = fs::read(&path).map_err(|error| cannot("read", &path, &error))?;
+            // Fails now, and not halfway, when the file is read-only.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .map_err(|error| cannot("write", &path, &error))?;
+            originals.push((path, original));
+        }
+        write_config(repo, &self.config)?;
+        for (index, edit) in self.edits.iter().enumerate() {
+            let path = &originals[index].0;
+            if let Err(error) = fs::write(path, &edit.text) {
+                for (path, original) in &originals[..=index] {
+                    let _ = fs::write(path, original);
+                }
+                let _ = fs::remove_file(repo.root.join(FILE_NAME));
+                return Err(cannot("write", path, &error));
+            }
         }
         Ok(())
     }

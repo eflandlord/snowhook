@@ -165,11 +165,23 @@ fn install(force: bool) -> Result<bool> {
         )));
     }
     let actions = plan.apply(|hook| replace.contains(&hook))?;
-    if let Some(folder) = plan.husky_folder() {
+    if let Some(old) = plan.old_husky() {
         println!(
             "Git looked for hooks in {}, which Husky set. The setting, core.hooksPath, was removed.",
-            folder.display()
+            old.hooks_dir.display()
         );
+        if !old.forgotten.is_empty() {
+            println!(
+                "    snowhook.toml does not call these scripts from Husky: {}",
+                old.forgotten.join(", ")
+            );
+        }
+        for worktree in &old.worktrees {
+            println!(
+                "    The worktree {} still uses Husky, and its hooks do not run any more. Move it to Snowhook too.",
+                worktree.display()
+            );
+        }
     }
     if actions.is_empty() {
         println!("snowhook.toml has no hooks, so there is nothing to install.");

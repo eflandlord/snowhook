@@ -184,17 +184,55 @@ fn a_renamed_dependency_is_found() {
 
 #[test]
 fn everything_else_in_the_manifest_stays_as_it_is() {
-    let before = "\n[dependencies] # used at run time\n\n# For the tests.\n[dev-dependencies]\n# Hooks\ncargo-husky = { version = \"1\", features = [ \"user-hooks\" ] } # old\nlog   =   '0.4' # keep\n";
-    let after = "\n[dependencies] # used at run time\n\n# For the tests.\n[dev-dependencies]\nlog   =   '0.4' # keep\n";
-    for line_end in ["\n", "\r\n"] {
-        let repo = with_cargo("");
-        repo.write_script(".cargo-husky/hooks/pre-commit", "#!/bin/sh\n");
-        let head = repo.read("Cargo.toml");
-        let text = |tail: &str| format!("{head}{tail}").replace('\n', line_end);
-        repo.write("Cargo.toml", &text(before));
-        repo.snowhook(&["migrate", "--write"]).expect(0);
-        assert_eq!(repo.read("Cargo.toml"), text(after));
+    let head = "[package]\nname = \"x\"\nedition = \"2021\"\n";
+    for (before, after) in [
+        (
+            "\n[dependencies] # used at run time\n\n# For the tests.\n[dev-dependencies]\n# Keep sorted\ncargo-husky = { version = \"1\", features = [ \"user-hooks\" ] } # old\nlog   =   '0.4' # keep\n",
+            "\n[dependencies] # used at run time\n\n# For the tests.\n[dev-dependencies]\n# Keep sorted\nlog   =   '0.4' # keep\n",
+        ),
+        (
+            "\n[dev-dependencies]\ncargo-husky.version = \"1\"\ncargo-husky.features = [\n  \"user-hooks\",\n]\n\n[lib]\nname = \"y\"",
+            "\n[lib]\nname = \"y\"",
+        ),
+        (
+            "\n[dev-dependencies.cargo-husky]\nversion = \"1\"\n# why\nfeatures = [\"user-hooks\"]\n\n[dev-dependencies.log]\nversion = \"0.4\"\n",
+            "\n# why\n\n[dev-dependencies.log]\nversion = \"0.4\"\n",
+        ),
+        // One line ends differently from the others.
+        (
+            "\r\n[dev-dependencies]\nlog = \"0.4\"\ncargo-husky = \"1\"\n",
+            "\r\n[dev-dependencies]\nlog = \"0.4\"\n",
+        ),
+    ] {
+        for (start, line_end) in [("", "\n"), ("\u{feff}", "\n"), ("", "\r\n")] {
+            let repo = with_cargo("");
+            repo.write_script(".cargo-husky/hooks/pre-commit", "#!/bin/sh\n");
+            let text = |tail: &str| {
+                let text = format!("{start}{head}{tail}");
+                if line_end == "\n" {
+                    text
+                } else {
+                    text.replace("\r\n", "\n").replace('\n', line_end)
+                }
+            };
+            repo.write("Cargo.toml", &text(before));
+            repo.snowhook(&["migrate", "--write"]).expect(0);
+            assert_eq!(repo.read("Cargo.toml"), text(after));
+        }
     }
+}
+
+#[test]
+fn a_list_on_one_line_is_only_named() {
+    let repo = with_cargo("");
+    let cargo = format!(
+        "dev-dependencies = {{ cargo-husky = \"1\", log = \"0.4\" }}\n{}",
+        repo.read("Cargo.toml")
+    );
+    repo.write("Cargo.toml", &cargo);
+    let text = repo.snowhook(&["migrate", "--write"]).expect(0);
+    assert!(text.contains("by hand"), "{text}");
+    assert_eq!(repo.read("Cargo.toml"), cargo);
 }
 
 #[test]

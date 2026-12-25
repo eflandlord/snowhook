@@ -329,3 +329,254 @@ fn only_the_husky_lines_of_package_json_change() {
         "{\r\n\t\"version\": \"1.0.0\",\r\n\t\"b\": [1.50, \"é\"],\r\n\t\"a\": { \"z\": 1, \"y\": [] }\r\n}"
     );
 }
+
+const BLOCKS: &str = "echo mine-ran\nexit 1\n";
+
+/// Moves the project, installs, and expects its pre-commit script to block a commit.
+#[track_caller]
+fn move_and_expect_the_script_to_run(repo: &Repo) -> String {
+    let text = repo.snowhook(&["migrate", "--write"]).expect(0);
+    repo.snowhook(&["install"]).expect(0);
+    let run = repo.git_in(&repo.root, &["commit", "--allow-empty", "-m", "x"]);
+    assert_ne!(run.code, 0, "{text}{}", run.text);
+    assert!(run.text.contains("mine-ran"), "{text}{}", run.text);
+    text
+}
+
+#[test]
+fn the_folder_that_git_uses_is_found() {
+    // The package that lists Husky is not the one whose script sets it up.
+    let repo = with_husky_9();
+    repo.write("package.json", &PACKAGE.replace("\"husky\"\n", "\"tsc\"\n"));
+    repo.write(
+        "web/package.json",
+        "{\n  \"scripts\": { \"prepare\": \"cd .. && husky web/.husky\" }\n}\n",
+    );
+    std::fs::rename(repo.root.join(".husky"), repo.root.join("web/.husky")).unwrap();
+    repo.write("web/.husky/pre-commit", BLOCKS);
+    repo.git(&["config", "core.hooksPath", "web/.husky/_"]);
+    move_and_expect_the_script_to_run(&repo);
+    assert!(
+        repo.read("web/package.json")
+            .contains("\"prepare\": \"snowhook install\"")
+    );
+
+    let repo = with_husky_9();
+    let prepare = "\"if [ -d .git ]; then husky tools/hooks; fi\"\n";
+    repo.write("package.json", &PACKAGE.replace("\"husky\"\n", prepare));
+    std::fs::create_dir(repo.root.join("tools")).unwrap();
+    std::fs::rename(repo.root.join(".husky"), repo.root.join("tools/hooks")).unwrap();
+    repo.write("tools/hooks/pre-commit", BLOCKS);
+    repo.git(&["config", "core.hooksPath", "tools/hooks/_"]);
+    let text = move_and_expect_the_script_to_run(&repo);
+    assert!(text.contains("`prepare`"), "{text}");
+}
+
+#[test]
+fn nothing_changes_when_the_scripts_are_not_found() {
+    let repo = Repo::new();
+    repo.write("package.json", PACKAGE);
+    let text = repo.snowhook(&["migrate", "--write"]).expect(2);
+    assert!(text.contains(".husky"), "{text}");
+    assert_eq!(repo.read("package.json"), PACKAGE);
+    assert!(!repo.exists("snowhook.toml"));
+}
+
+#[test]
+fn versions_before_husky_5_are_refused() {
+    let repo = with_husky_9();
+    for version in ["^3.1.0", "1", "~0.14.3"] {
+        let package = PACKAGE.replace("^9.1.7", version);
+        repo.write("package.json", &package);
+        let text = repo.snowhook(&["migrate", "--write"]).expect(2);
+        assert!(text.contains("5 to 9"), "{text}");
+        assert_eq!(repo.read("package.json"), package);
+        assert!(!repo.exists("snowhook.toml"));
+    }
+}
+
+#[test]
+fn a_package_json_that_cannot_be_read_stops_everything() {
+    let repo = with_husky_9();
+    let broken = PACKAGE.replace("  \"devDep", "<<<<<<< HEAD\n  \"devDep");
+    repo.write("package.json", &broken);
+    repo.write(".husky/pre-commit", BLOCKS);
+    let text = repo.snowhook(&["migrate", "--write"]).expect(2);
+    assert!(text.contains("package.json"), "{text}");
+    repo.write("snowhook.toml", &common::passing());
+    let text = repo.snowhook(&["install"]).expect(2);
+    assert!(text.contains("package.json"), "{text}");
+    assert_eq!(hooks_path(&repo), ".husky/_");
+}
+
+#[test]
+fn husky_is_removed_wherever_it_stands() {
+    for (before, after) in [
+        (r#"{"devDependencies": {"husky": "^9.1.7"}}"#, "{}"),
+        (
+            "{\n  \"devDependencies\": {\n    \"husky\": \"9\"\n  }\n}\n",
+            "{}\n",
+        ),
+        (
+            r#"{"devDependencies": {"husky": "8", "a": "1", "husky": "9"}, "b": 1}"#,
+            r#"{"devDependencies": {"a": "1"}, "b": 1}"#,
+        ),
+        (
+            r#"{"dependencies": {"husky": "9"}, "devDependencies": {"husky": "9", "a": "1"}}"#,
+            r#"{"devDependencies": {"a": "1"}}"#,
+        ),
+    ] {
+        let repo = with_husky_9();
+        repo.write(".husky/pre-commit", BLOCKS);
+        repo.write("package.json", before);
+        move_and_expect_the_script_to_run(&repo);
+        assert_eq!(repo.read("package.json"), after);
+    }
+}
+
+#[test]
+fn a_script_that_needs_the_terminal_is_named() {
+    let repo = with_husky_9();
+    repo.write(
+        ".husky/prepare-commit-msg",
+        "exec < /dev/tty && npx cz --hook\n",
+    );
+    let text = repo.snowhook(&["migrate"]).expect(0);
+    assert!(
+        text.contains("Note: .husky/prepare-commit-msg") && text.contains("terminal"),
+        "{text}"
+    );
+}
+
+#[test]
+fn staging_is_noticed_through_package_scripts() {
+    for (line, script, stages) in [
+        ("npm run precommit", "npm run fix", true),
+        ("yarn precommit", "nano-staged", true),
+        ("pnpm --silent run precommit && true", "git stage .", true),
+        ("npm run precommit", "npm run precommit", false),
+        ("npm run other", "lint-staged", false),
+    ] {
+        let repo = with_husky_9();
+        repo.write(
+            "package.json",
+            &PACKAGE.replace(
+                "\"test\": \"jest\"",
+                &format!("\"precommit\": \"{script}\",\n    \"fix\": \"lint-staged\""),
+            ),
+        );
+        repo.write(".husky/pre-commit", &format!("{line}\n"));
+        repo.snowhook(&["migrate", "--write"]).expect(0);
+        assert_eq!(
+            config(&repo).hooks[&HookName::PreCommit].commands[0].stages_files,
+            stages,
+            "{line}, {script}"
+        );
+    }
+}
+
+#[test]
+fn a_hooks_path_that_someone_set_by_hand_stays() {
+    let repo = Repo::new();
+    repo.write("snowhook.toml", &common::passing());
+    repo.write_script(".husky/pre-push", BLOCKS);
+    repo.git(&["config", "core.hooksPath", ".husky"]);
+    for args in [&["install"][..], &["install", "--force"]] {
+        let text = repo.snowhook(args).expect(2);
+        assert!(text.contains("git config --unset core.hooksPath"), "{text}");
+        assert_eq!(hooks_path(&repo), ".husky");
+    }
+}
+
+#[test]
+fn install_names_the_scripts_that_stop_running() {
+    let repo = with_husky_9();
+    repo.write("package.json", "{}");
+    let config = common::shell("pre-commit", "mine", "sh .husky/pre-commit", "");
+    repo.write("snowhook.toml", &config);
+    repo.write(".husky/pre-commit", BLOCKS);
+    repo.write(".husky/pre-push", BLOCKS);
+    let text = repo.snowhook(&["install"]).expect(0);
+    assert!(text.contains(".husky/pre-push"), "{text}");
+    assert!(!text.contains(".husky/pre-commit"), "{text}");
+}
+
+#[test]
+fn another_hooks_path_in_the_repository_is_not_lost() {
+    let repo = with_husky_9();
+    repo.write("package.json", "{}");
+    repo.write("snowhook.toml", &common::passing());
+    repo.git(&["config", "extensions.worktreeConfig", "true"]);
+    repo.git(&["config", "--worktree", "core.hooksPath", ".husky/_"]);
+    repo.git(&["config", "--local", "core.hooksPath", "my-hooks"]);
+    let text = repo.snowhook(&["install"]).expect(2);
+    assert!(text.contains("core.hooksPath"), "{text}");
+    assert_eq!(
+        repo.git(&["config", "--get-all", "core.hooksPath"]),
+        "my-hooks\n.husky/_"
+    );
+}
+
+#[test]
+fn install_names_other_worktrees_that_still_use_husky() {
+    let repo = with_husky_9();
+    repo.write(".husky/pre-commit", BLOCKS);
+    repo.commit_all("x");
+    let other = repo.home.path().join("other");
+    repo.git(&["worktree", "add", "-q", other.to_str().unwrap()]);
+    repo.snowhook(&["migrate", "--write"]).expect(0);
+    let text = repo.snowhook(&["install"]).expect(0);
+    assert!(
+        text.contains("other") && text.contains("still uses Husky"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_personal_startup_file_is_named() {
+    for (path, version) in [(".huskyrc", "8"), (".config/husky/init.sh", "9")] {
+        let repo = with_husky_9();
+        repo.write("package.json", &PACKAGE.replace("^9.1.7", version));
+        repo.write_script(".husky/pre-commit", BLOCKS);
+        let home = repo.home.path().join("home");
+        std::fs::create_dir_all(home.join(path).parent().unwrap()).unwrap();
+        let run = || -> common::Run {
+            repo.command(common::BIN, &repo.root)
+                .args(["migrate"])
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .env_remove("XDG_CONFIG_HOME")
+                .output()
+                .unwrap()
+                .into()
+        };
+        assert!(!run().expect(0).contains(path));
+        std::fs::write(home.join(path), "").unwrap();
+        let text = run().expect(0);
+        assert!(text.contains(path), "{text}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_write_leaves_everything_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = with_husky_8();
+    let script = format!("{LOADS_HUSKY}{BLOCKS}");
+    repo.write_script(".husky/pre-commit", &script);
+    let package = repo.root.join("package.json");
+    let before = repo.read("package.json");
+    std::fs::set_permissions(&package, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .open(&package)
+        .is_ok()
+    {
+        return; // The super user can write everything.
+    }
+    let text = repo.snowhook(&["migrate", "--write"]).expect(2);
+    assert!(text.contains("package.json"), "{text}");
+    assert!(!repo.exists("snowhook.toml"));
+    assert_eq!(repo.read(".husky/pre-commit"), script);
+    assert_eq!(repo.read("package.json"), before);
+}

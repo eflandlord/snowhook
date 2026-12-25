@@ -107,7 +107,13 @@ impl Repo {
 
     /// Every value of `core.hooksPath` with its scope. The last one counts.
     pub fn hooks_path_settings(&self) -> Vec<(String, String)> {
-        let args = ["config", "--show-scope", "--get-all", "core.hooksPath"];
+        let args = [
+            "config",
+            "--show-scope",
+            "--type=path",
+            "--get-all",
+            "core.hooksPath",
+        ];
         // Fails when it is not set.
         let output = self.git(args).unwrap_or_default();
         String::from_utf8_lossy(&output)

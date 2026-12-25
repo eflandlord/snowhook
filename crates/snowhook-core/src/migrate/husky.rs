@@ -14,55 +14,133 @@ use crate::install::is_executable;
 
 const PACKAGE: &str = "husky";
 const DEPENDENCIES: [&str; 3] = ["dependencies", "devDependencies", "optionalDependencies"];
+const STAGES: [&str; 6] = [
+    "lint-staged",
+    "nano-staged",
+    "pretty-quick",
+    "git add",
+    "git stage",
+    "git update-index",
+];
+
+pub(super) type Scripts = BTreeMap<String, String>;
 
 /// Whether a package.json of this project lists Husky.
 pub(crate) fn is_used(repo: &Repo) -> Result<bool> {
-    Ok(!packages(repo)?.is_empty())
+    Ok(packages(repo)?.iter().any(|package| package.lists_husky()))
+}
+
+/// The folder with the person's scripts, when `hooks_path` is a folder that Husky gave to Git.
+pub(crate) fn folder(repo: &Repo, hooks_path: &str) -> Option<PathBuf> {
+    let given = repo.root.join(hooks_path);
+    let folder = match given.parent() {
+        Some(parent) if given.ends_with("_") => parent,
+        _ => &given,
+    };
+    // Someone may also have named a folder `.husky` without ever using Husky.
+    let has = |name: &str| folder.join("_").join(name).is_file();
+    (given.ends_with(".husky/_") || has("husky.sh") || has("h")).then(|| folder.to_owned())
 }
 
 pub(super) fn read(repo: &Repo) -> Result<Found> {
     let mut found = Found::default();
+    let packages = packages(repo)?;
     let mut scripts_seen = BTreeSet::new();
-    for package in packages(repo)? {
-        if package.major == Some(4) {
+    let root_scripts = scripts(&read_text(repo, Path::new("package.json")).unwrap_or_default());
+    for package in packages.iter().filter(|package| package.lists_husky()) {
+        let major = package.major();
+        if let Some(major @ ..5) = major {
             return Err(Error::new(format!(
-                "{} uses Husky 4, and `snowhook migrate` reads versions 5 to 9. \
+                "{} uses Husky {major}, and `snowhook migrate` reads versions 5 to 9. \
                  Copy the hooks from its settings to snowhook.toml by hand",
                 shown(&package.path)
             )));
         }
-        let folder = package.path.parent().unwrap_or(Path::new(""));
-        let (edit, leftovers) = edit_package(&package)?;
-        for hooks in hook_folders(repo, folder, &package.text) {
+        let folder = package.folder();
+        let mut commands = root_scripts.clone();
+        commands.extend(scripts(&package.text));
+        for hooks in hook_folders(repo, package, &packages)? {
             for hook in HookName::ALL {
                 let path = hooks.join(hook.as_str());
                 if repo.root.join(&path).is_file() && scripts_seen.insert(path.clone()) {
-                    carry_script(repo, &path, *hook, package.major, &mut found)?;
+                    carry_script(repo, &path, *hook, major, &commands, &mut found)?;
                 }
             }
         }
-        found.edits.push(edit);
-        found.notes.extend(leftovers);
         found.steps.push(install_step(repo, folder));
     }
-    if !found.steps.is_empty() && has_startup_file() {
-        found.notes.push(
-            "Husky also runs `init.sh` in your own settings folder, and Snowhook does not. \
-             If a hook needs it, move those lines into the script"
-                .into(),
-        );
+    if found.steps.is_empty() {
+        return Ok(found);
+    }
+    for package in &packages {
+        let (edit, leftovers) = edit_package(package)?;
+        if !edit.changes.is_empty() {
+            found.edits.push(edit);
+        }
+        found.notes.extend(leftovers);
+    }
+    for file in startup_files() {
+        found.notes.push(format!(
+            "Husky can also run {}, and Snowhook does not. \
+             If a hook needs it, move those lines into the script",
+            shown(&file)
+        ));
     }
     Ok(found)
 }
 
+/// A package.json that mentions Husky.
 struct Package {
     path: PathBuf,
     text: String,
-    /// `None` when the version does not start with a number, such as `latest`.
-    major: Option<u32>,
 }
 
-/// The package.json files of the project that list Husky.
+impl Package {
+    fn folder(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new(""))
+    }
+
+    fn lists_husky(&self) -> bool {
+        listed_version(&self.text).is_some()
+    }
+
+    /// `None` when the version does not start with a number, such as `latest`.
+    fn major(&self) -> Option<u32> {
+        let version = listed_version(&self.text)?;
+        let digits: String = version
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().ok()
+    }
+
+    /// The folder that a script gives to Husky. Husky takes it from the root.
+    fn named_folder(&self) -> Option<PathBuf> {
+        scripts(&self.text)
+            .into_values()
+            .find_map(|script| without_husky(&script)?.folder)
+            .map(PathBuf::from)
+    }
+}
+
+fn listed_version(package: &str) -> Option<String> {
+    DEPENDENCIES.iter().find_map(|list| {
+        let dependencies = object(member(package, list)?.get())?;
+        Some(dependencies.get(PACKAGE)?.get().to_owned())
+    })
+}
+
+/// The commands of a package.json by name.
+fn scripts(package: &str) -> Scripts {
+    member(package, "scripts")
+        .and_then(|scripts| object(scripts.get()))
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, script)| Some((name, serde_json::from_str(script.get()).ok()?)))
+        .collect()
+}
+
 fn packages(repo: &Repo) -> Result<Vec<Package>> {
     let mut packages = Vec::new();
     for path in repo.find_files(&["package.json"])? {
@@ -73,44 +151,49 @@ fn packages(repo: &Repo) -> Result<Vec<Package>> {
         let Ok(text) = read_text(repo, &path) else {
             continue;
         };
-        let version = DEPENDENCIES.iter().find_map(|list| {
-            let version = object(member(&text, list)?.get())?
-                .get(PACKAGE)?
-                .get()
-                .to_owned();
-            Some(version)
-        });
-        let Some(version) = version else { continue };
-        let digits: String = version
-            .chars()
-            .skip_while(|c| !c.is_ascii_digit())
-            .take_while(char::is_ascii_digit)
-            .collect();
-        packages.push(Package {
-            path,
-            text,
-            major: digits.parse().ok(),
-        });
+        if !text.contains(PACKAGE) {
+            continue;
+        }
+        if object(&text).is_none() {
+            return Err(Error::new(format!(
+                "cannot read {}, which mentions Husky, because it is not valid JSON. Nothing was changed",
+                shown(&path)
+            )));
+        }
+        packages.push(Package { path, text });
     }
     Ok(packages)
 }
 
-/// Husky runs from the root, and takes its folder from there. People also keep it by the package.
-fn hook_folders(repo: &Repo, folder: &Path, package: &str) -> Vec<PathBuf> {
-    let scripts = member(package, "scripts").and_then(|scripts| object(scripts.get()));
-    let named = scripts
+/// Where the hooks of `package` are, relative to the root.
+fn hook_folders(repo: &Repo, package: &Package, all: &[Package]) -> Result<Vec<PathBuf>> {
+    let exists = |folder: &PathBuf| repo.root.join(folder).is_dir();
+    let used_by_git = repo
+        .hooks_path_settings()
+        .last()
+        .and_then(|(_, value)| folder(repo, value))
+        .and_then(|folder| Some(folder.strip_prefix(&repo.root).ok()?.to_owned()));
+    let certain: Vec<_> = [package.named_folder(), used_by_git]
         .into_iter()
-        .flat_map(BTreeMap::into_values)
-        .filter_map(|script| serde_json::from_str::<String>(script.get()).ok())
-        .find_map(|script| without_husky(&script)?.folder);
-    let folders = named
-        .map(PathBuf::from)
+        .flatten()
+        .filter(exists)
+        .collect();
+    if !certain.is_empty() {
+        return Ok(certain);
+    }
+    [PathBuf::from(".husky"), package.folder().join(".husky")]
         .into_iter()
-        .chain([PathBuf::from(".husky"), folder.join(".husky")]);
-    folders
-        .filter(|folder| repo.root.join(folder).is_dir())
-        .take(1)
-        .collect()
+        .chain(all.iter().filter_map(Package::named_folder))
+        .find(exists)
+        .map(|folder| vec![folder])
+        .ok_or_else(|| {
+            Error::new(format!(
+                "{} lists Husky, but there is no .husky folder and Git uses no other folder of Husky. Nothing was changed.\n\
+                 If its scripts are elsewhere, run the script that starts Husky, and then `snowhook migrate` again.\n\
+                 If this project has no hooks, remove husky from that file and run `snowhook init`",
+                shown(&package.path)
+            ))
+        })
 }
 
 fn carry_script(
@@ -118,6 +201,7 @@ fn carry_script(
     path: &Path,
     hook: HookName,
     major: Option<u32>,
+    scripts: &Scripts,
     found: &mut Found,
 ) -> Result<()> {
     let text = read_text(repo, path)?;
@@ -149,8 +233,14 @@ fn carry_script(
         name: name.clone(),
         run,
         shell: true,
-        stages_files: hook == HookName::PreCommit && stages_files(&text),
+        stages_files: hook == HookName::PreCommit && stages_files(&text, scripts),
     });
+    if text.contains("/dev/tty") {
+        found.notes.push(format!(
+            "{name} uses the terminal (/dev/tty). Snowhook runs commands without one, so this script will fail. \
+             Take that part out of the hook"
+        ));
+    }
     if !loads_husky.is_empty() {
         found.edits.push(Edit {
             path: path.to_owned(),
@@ -177,27 +267,50 @@ fn is_husky_line(line: &str) -> bool {
     (line.starts_with(". ") || line.starts_with("source ")) && line.contains("_/husky.sh")
 }
 
-/// Whether a script seems to change what is staged. These tools do it on purpose.
-pub(super) fn stages_files(script: &str) -> bool {
-    script
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .any(|line| {
-            ["lint-staged", "pretty-quick", "git add"]
-                .iter()
-                .any(|tool| line.contains(tool))
-        })
+/// Whether a script seems to change what is staged. These tools do it on purpose. Scripts often
+/// start them with `npm run`, so `scripts` are those of the package.
+pub(super) fn stages_files(script: &str, scripts: &Scripts) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut waiting = vec![script];
+    while let Some(script) = waiting.pop() {
+        for line in script.lines().map(str::trim_start) {
+            if line.starts_with('#') {
+                continue;
+            }
+            if STAGES.iter().any(|tool| line.contains(tool)) {
+                return true;
+            }
+            for command in line.split(['&', '|', ';']) {
+                let mut words = command
+                    .split_whitespace()
+                    .skip_while(|word| !["npm", "yarn", "pnpm", "bun"].contains(word));
+                let called = words.find_map(|word| scripts.get_key_value(word));
+                if let Some((name, script)) = called
+                    && seen.insert(name)
+                {
+                    waiting.push(script);
+                }
+            }
+        }
+    }
+    false
 }
 
-fn has_startup_file() -> bool {
-    let folder = |name| {
-        std::env::var_os(name)
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-    };
-    folder("XDG_CONFIG_HOME")
-        .or_else(|| Some(std::env::home_dir()?.join(".config")))
-        .is_some_and(|folder| folder.join("husky/init.sh").is_file())
+/// What Husky reads from the person's own settings. Older versions use the first one.
+fn startup_files() -> Vec<PathBuf> {
+    let home = std::env::home_dir();
+    let settings = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(home.as_ref()?.join(".config")));
+    [
+        home.map(|home| home.join(".huskyrc")),
+        settings.map(|settings| settings.join("husky/init.sh")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|file| file.is_file())
+    .collect()
 }
 
 fn install_step(repo: &Repo, folder: &Path) -> String {
@@ -227,6 +340,17 @@ fn install_step(repo: &Repo, folder: &Path) -> String {
     format!("Run `{add}`{place}, then `{run} snowhook install`.")
 }
 
+/// Takes one entry for Husky out of a list of dependencies, and the list if it is then empty.
+fn without_husky_in(text: &str, list: &str) -> Option<String> {
+    let place = place_of(text, object(member(text, list)?.get())?.get(PACKAGE)?);
+    let text = without_entry(text, place, PACKAGE)?;
+    let rest = member(&text, list)?;
+    if object(rest.get())?.is_empty() {
+        return without_entry(&text, place_of(&text, rest), list);
+    }
+    Some(text)
+}
+
 /// Takes Husky out of a package.json. Also names the scripts that still use it.
 fn edit_package(package: &Package) -> Result<(Edit, Vec<String>)> {
     let path = shown(&package.path);
@@ -234,25 +358,22 @@ fn edit_package(package: &Package) -> Result<(Edit, Vec<String>)> {
     let mut changes = Vec::new();
     let mut leftovers = Vec::new();
     for list in DEPENDENCIES {
-        let Some(entry) = member(&text, list)
-            .and_then(|list| object(list.get()))
-            .and_then(|list| Some(place_of(&text, list.get(PACKAGE)?)))
-        else {
-            continue;
-        };
-        text = without_entry(&text, entry, PACKAGE).unwrap_or_else(|| {
-            let list_place = member(&text, list).map(|value| place_of(&text, value));
-            list_place
-                .and_then(|place| without_entry(&text, place, list))
-                .unwrap_or_else(|| text.clone())
-        });
-        changes.push(format!("{path}: remove husky from {list}"));
+        let mut is_changed = false;
+        // The same name can be there twice.
+        while let Some(shorter) = without_husky_in(&text, list) {
+            text = shorter;
+            is_changed = true;
+        }
+        if is_changed {
+            changes.push(format!("{path}: remove husky from {list}"));
+        }
     }
-    let scripts = member(&package.text, "scripts").and_then(|scripts| object(scripts.get()));
-    for (name, value) in scripts.unwrap_or_default() {
-        let Ok(script) = serde_json::from_str::<String>(value.get()) else {
-            continue;
-        };
+    if listed_version(&text).is_some() {
+        leftovers.push(format!(
+            "remove husky from {path} by hand, because Snowhook cannot edit that line"
+        ));
+    }
+    for (name, script) in scripts(&package.text) {
         if let Some(change) = without_husky(&script) {
             let place = member(&text, "scripts")
                 .and_then(|scripts| object(scripts.get()))
@@ -289,7 +410,7 @@ struct Change {
 /// The script with `snowhook install` in place of `husky` or `husky install`.
 fn without_husky(script: &str) -> Option<Change> {
     // Each part keeps the separator in front of it.
-    let mut parts: Vec<(&str, &str)> = Vec::new();
+    let mut parts: Vec<(&str, String)> = Vec::new();
     let (mut separator, mut rest) = ("", script);
     loop {
         let next = ["&&", "||", ";"]
@@ -297,13 +418,14 @@ fn without_husky(script: &str) -> Option<Change> {
             .filter_map(|mark| Some((rest.find(mark)?, *mark)))
             .min();
         let Some((at, mark)) = next else {
-            parts.push((separator, rest.trim()));
+            parts.push((separator, rest.trim().to_owned()));
             break;
         };
-        parts.push((separator, rest[..at].trim()));
+        parts.push((separator, rest[..at].trim().to_owned()));
         (separator, rest) = (mark, &rest[at + mark.len()..]);
     }
-    let folder_of = |part: &str| -> Option<Option<String>> {
+    // The folder, and where the output goes.
+    let arguments_of = |part: &str| -> Option<(Option<String>, String)> {
         let runners = [
             "npx", "bunx", "npm", "pnpm", "yarn", "exec", "run", "--no", "--",
         ];
@@ -313,25 +435,29 @@ fn without_husky(script: &str) -> Option<Change> {
         (words.next() == Some(PACKAGE)).then_some(())?;
         let mut words = words.peekable();
         words.next_if_eq(&"install");
-        match (words.next(), words.next()) {
-            (None, _) => Some(None),
-            (Some(folder), None) if !folder.starts_with(['-', '>', '|']) => {
-                Some(Some(folder.trim_matches(['"', '\'']).to_owned()))
+        let words: Vec<_> = words.collect();
+        let redirect = words.iter().position(|word| word.contains('>'));
+        let (words, output) = words.split_at(redirect.unwrap_or(words.len()));
+        let folder = match words {
+            [] => None,
+            [folder] if !folder.starts_with(['-', '|', '&', '<']) => {
+                Some(folder.trim_matches(['"', '\'']).to_owned())
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some((folder, output.join(" ")))
     };
-    let (at, folder) = parts
+    let (at, (folder, output)) = parts
         .iter()
         .enumerate()
-        .find_map(|(index, (_, part))| Some((index, folder_of(part)?)))?;
-    parts[at].1 = "snowhook install";
+        .find_map(|(index, (_, part))| Some((index, arguments_of(part)?)))?;
+    parts[at].1 = format!("snowhook install {output}").trim_end().to_owned();
     // Husky has to start in the root. Snowhook finds it, and has to start where it is installed.
     let goes_up = |part: &str| {
         part.strip_prefix("cd ")
             .is_some_and(|to| to.trim().split('/').all(|step| matches!(step, ".." | "")))
     };
-    if at > 0 && parts[at].0 == "&&" && goes_up(parts[at - 1].1) {
+    if at > 0 && parts[at].0 == "&&" && goes_up(&parts[at - 1].1) {
         parts[at].0 = parts[at - 1].0;
         parts.remove(at - 1);
     }
@@ -346,7 +472,7 @@ fn without_husky(script: &str) -> Option<Change> {
                 script.push(' ');
             }
         }
-        script.push_str(part);
+        script.push_str(&part);
     }
     Some(Change { script, folder })
 }
@@ -368,15 +494,18 @@ fn place_of(text: &str, value: &RawValue) -> Range<usize> {
     start..start + value.get().len()
 }
 
-/// Removes a member from its object, and one comma. `None` when it is the only one.
+/// Removes a member from its object, and one comma.
 fn without_entry(text: &str, value: Range<usize>, name: &str) -> Option<String> {
     let before = text[..value.start].trim_end().strip_suffix(':')?.trim_end();
     let start = before.strip_suffix(&format!("\"{name}\""))?.len();
     let after = text[value.end..].trim_start();
     let range = if let Some(rest) = after.strip_prefix(',') {
         start..text.len() - rest.trim_start().len()
+    } else if let Some(before) = text[..start].trim_end().strip_suffix(',') {
+        before.len()..value.end
     } else {
-        text[..start].trim_end().strip_suffix(',')?.len()..value.end
+        // It is the only one, so only the braces stay.
+        text[..start].trim_end().len()..text.len() - after.len()
     };
     let mut text = text.to_owned();
     text.replace_range(range, "");
@@ -406,6 +535,11 @@ mod tests {
                 "snowhook install && tsc",
             ),
             ("cd web && husky", "cd web && snowhook install"),
+            (
+                "husky 2>/dev/null || true",
+                "snowhook install 2>/dev/null || true",
+            ),
+            ("husky .husky > log 2>&1", "snowhook install > log 2>&1"),
         ] {
             assert_eq!(
                 without_husky(old).map(|change| change.script).as_deref(),
@@ -416,6 +550,7 @@ mod tests {
             "node .husky/install.mjs",
             "husky add x y",
             "husky-init",
+            "husky &",
             "tsc",
             "",
         ] {
