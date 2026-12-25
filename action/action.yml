@@ -15,6 +15,11 @@ inputs:
 runs:
   using: composite
   steps:
+    # A pull request that was checked out earlier can contain a link with this name. The next step
+    # would empty the folder it points to.
+    - shell: bash
+      run: rm -rf .snowhook-rules
+
     # The rules come from the base branch, so a pull request cannot weaken its own rules.
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       if: github.event_name != 'merge_group'
@@ -28,6 +33,7 @@ runs:
           !/*/
           /.github/
           /docs/
+          /[Pp][Uu][Ll][Ll]_[Rr][Ee][Qq][Uu][Ee][Ss][Tt]_[Tt][Ee][Mm][Pp][Ll][Aa][Tt][Ee]/
 
     - if: inputs.program == '' && github.event_name != 'merge_group'
       shell: bash

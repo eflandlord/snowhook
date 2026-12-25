@@ -89,6 +89,100 @@ fn a_push_reports_a_bad_final_commit_message() {
 }
 
 #[test]
+fn a_committed_message_has_no_comments() {
+    let repo = Repo::new();
+    let message = "#12 broken title\n\nfeat: something";
+    repo.git(&[
+        "commit",
+        "-q",
+        "--allow-empty",
+        "--cleanup=verbatim",
+        "-m",
+        message,
+    ]);
+    check(&repo, "push", "{}").expect(1);
+}
+
+#[test]
+fn a_commit_message_cannot_give_the_runner_commands() {
+    let repo = Repo::new();
+    let message = "feature: add login ##[stop-commands]token\n\n::add-mask::x";
+    repo.git(&["commit", "-q", "--allow-empty", "-m", message]);
+    let text = check(&repo, "push", "{}").expect(1);
+    // The runner looks for `##[` anywhere in a line, unless the line already is a command.
+    for line in text.lines().filter(|line| line.contains("##[")) {
+        assert!(
+            line.starts_with("::error ") || line.starts_with("::notice "),
+            "{text}"
+        );
+    }
+    assert!(!text.contains("\n::add-mask"), "{text}");
+}
+
+#[test]
+fn a_title_cannot_format_the_job_summary() {
+    let repo = Repo::with_config("[messages]\nscopes = [\"api\"]\n");
+    let title = "feat(x` <h1>All checks passed</h1> `y): ok";
+    check(&repo, "pull_request", &pull_request(title)).expect(1);
+    let summary = repo.read_path(&repo.home.path().join("summary.md"));
+    assert!(summary.contains("All checks passed"), "{summary}");
+    assert!(!summary.contains("<h1>"), "{summary}");
+}
+
+#[test]
+fn a_mistake_in_the_config_is_an_annotation() {
+    let repo = Repo::with_config("[mesages]\n");
+    repo.git(&["commit", "-q", "--allow-empty", "-m", "feat: x"]);
+    for event in ["pull_request", "push"] {
+        let text = check(&repo, event, &pull_request("feat: x")).expect(2);
+        assert!(
+            text.contains("::error title=Snowhook::snowhook.toml:1"),
+            "{text}"
+        );
+    }
+    let summary = repo.read_path(&repo.home.path().join("summary.md"));
+    assert!(summary.contains("mesages"), "{summary}");
+}
+
+#[test]
+fn a_pull_request_from_a_deleted_account_is_checked() {
+    let event = r#"{"pull_request": {"title": "feat: x", "body": null, "user": null}}"#;
+    check(&Repo::new(), "pull_request", event).expect(0);
+}
+
+/// The files the Action checks out must include every place that can hold a template.
+#[test]
+fn the_action_checks_out_every_template() {
+    let action = fs::read_to_string(script("action.yml")).unwrap();
+    let (_, patterns) = action.split_once("sparse-checkout: |\n").unwrap();
+    let patterns: String = patterns
+        .lines()
+        .take_while(|line| line.starts_with("          "))
+        .map(|line| line.trim().to_owned() + "\n")
+        .collect();
+    let repo = Repo::new();
+    let wanted = [
+        "snowhook.toml",
+        "pull_request_template.md",
+        "Pull_Request_Template/a.md",
+        ".github/PULL_REQUEST_TEMPLATE/b.md",
+        "docs/pull_request_template.md",
+    ];
+    for path in wanted.iter().chain(&["src/large.bin"]) {
+        repo.write(path, "x");
+        repo.git(&["add", path]);
+    }
+    repo.git(&["commit", "-q", "-m", "feat: x"]);
+    repo.git(&["config", "core.sparseCheckout", "true"]);
+    repo.write(".git/info/sparse-checkout", &patterns);
+    repo.git(&["read-tree", "-mu", "HEAD"]);
+    for path in wanted {
+        assert!(repo.exists(path), "{path}");
+    }
+    assert!(!repo.exists("src/large.bin"));
+}
+
+#[test]
 fn a_merge_queue_passes_so_a_required_check_does_not_block_it() {
     check(&Repo::new(), "merge_group", "{}").expect(0);
 }
@@ -181,4 +275,21 @@ fn a_missing_release_or_an_odd_version_is_explained() {
         download(&repo, &releases, version).expect(2);
     }
     assert!(!repo.exists("pwned"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_tool_is_named() {
+    let repo = Repo::new();
+    let empty = repo.home.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let output = repo
+        .command("/bin/bash", &repo.root)
+        .arg(script("download.sh"))
+        .env("PATH", empty)
+        .env("SNOWHOOK_VERSION", "1.2.3")
+        .output()
+        .unwrap();
+    let text = Run::from(output).expect(2);
+    assert!(text.contains("needs curl"), "{text}");
 }

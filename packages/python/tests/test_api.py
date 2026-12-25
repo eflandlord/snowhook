@@ -39,6 +39,21 @@ def test_a_title_is_only_ever_text(title: str, repository: Path) -> None:
     assert not (repository / "pwned").exists()
 
 
+def test_odd_text_is_checked_like_any_other() -> None:
+    assert not validate_title("add\0login").passed
+    assert validate_title("feat: add \ud83d").passed
+    assert validate_pr("feat: add login", "\ud83d").passed
+    assert not validate_title("feat: " + "x" * 2_000_000).passed
+
+
+def test_a_program_that_cannot_start_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(snowhook, "_program", lambda: str(tmp_path / "missing"))
+    with pytest.raises(SnowhookError, match="cannot start"):
+        validate_title("feat: add login")
+
+
 def test_the_body_is_not_checked_unless_the_config_says_so() -> None:
     result = validate_pr("feat: add login", "")
     assert result.passed

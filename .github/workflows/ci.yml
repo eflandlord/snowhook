@@ -46,10 +46,15 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --locked --no-fail-fast
+      # As if a pull request had added this link. The Action must not follow it.
+      - run: mkdir "$RUNNER_TEMP/other" && touch "$RUNNER_TEMP/other/file" && ln -s "$RUNNER_TEMP/other" .snowhook-rules
+        shell: bash
       # Checks this pull request with the program that was just built.
       - uses: ./action
         with:
           program: ${{ github.workspace }}/target/debug/snowhook${{ runner.os == 'Windows' && '.exe' || '' }}
+      - run: test -e "$RUNNER_TEMP/other/file" && test ! -e .snowhook-rules
+        shell: bash
 
   python:
     name: Python ${{ matrix.python }} on ${{ matrix.os }}

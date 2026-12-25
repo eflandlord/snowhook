@@ -12,18 +12,11 @@ case "$GITHUB_EVENT_NAME" in
     ;;
   push)
     message=$RUNNER_TEMP/snowhook-message
-    result=$RUNNER_TEMP/snowhook-result
     git log -1 --format=%B >"$message"
-    code=0
-    "$SNOWHOOK_BIN" commit-msg "$message" 2>"$result" || code=$?
-    cat "$result" >&2
+    "$SNOWHOOK_BIN" commit-msg --github "$message" && exit
+    code=$?
     if [ "$code" = 1 ]; then
-      echo "::error title=Commit message::The message of the last commit needs a change. The job summary says what. It is already merged, so this only helps with the next one."
-      {
-        echo "## Snowhook"
-        echo
-        sed 's/^/    /' "$result"
-      } >>"$GITHUB_STEP_SUMMARY"
+      echo "This commit is already in the branch, so the result only helps with the next one."
     fi
     exit "$code"
     ;;

@@ -29,6 +29,12 @@ pub struct Args {
     format: Format,
 }
 
+impl Args {
+    pub fn for_github(&self) -> bool {
+        self.format == Format::Github
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Format {
     Text,
@@ -139,10 +145,13 @@ pub fn run(args: &Args) -> Result<bool> {
 
     let passed = title.iter().chain(&body).all(Part::passed);
     match args.format {
-        Format::Text => given(&title, &body)
+        Format::Text => given([("title", &title), ("body", &body)])
             .iter()
             .for_each(|(name, part)| part.print(name)),
-        Format::Github => github::report(&given(&title, &body))?,
+        Format::Github => {
+            let parts = [("Pull request title", &title), ("Pull request body", &body)];
+            github::report(&given(parts))?;
+        }
         Format::Json => {
             let result = json!({
                 "passed": passed,
@@ -155,8 +164,7 @@ pub fn run(args: &Args) -> Result<bool> {
     Ok(passed)
 }
 
-fn given<'a>(title: &'a Option<Part>, body: &'a Option<Part>) -> Vec<(&'static str, &'a Part)> {
-    let parts = [("title", title), ("body", body)];
+fn given<'a>(parts: [(&'static str, &'a Option<Part>); 2]) -> Vec<(&'static str, &'a Part)> {
     parts
         .into_iter()
         .filter_map(|(name, part)| Some((name, part.as_ref()?)))
@@ -174,7 +182,7 @@ fn read_input(args: &Args) -> Result<Input> {
         return Ok(Input {
             title: Some(event.title),
             body: Some(event.body.unwrap_or_default()),
-            author: Some(event.user.login),
+            author: event.user.map(|user| user.login),
         });
     }
     let body = match &args.body_file {

@@ -7,6 +7,10 @@ fail() {
   exit 2
 }
 
+for tool in curl tar awk; do
+  command -v "$tool" >/dev/null || fail "This action needs $tool, and this runner does not have it."
+done
+
 version=${SNOWHOOK_VERSION#v}
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "The version input must look like 1.2.3."
 

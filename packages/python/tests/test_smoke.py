@@ -14,6 +14,28 @@ WHEEL = os.environ.get("SNOWHOOK_WHEEL")
 
 
 @pytest.mark.skipif(WHEEL is None, reason="SNOWHOOK_WHEEL is not set")
+def test_a_plain_folder_with_the_package_works(tmp_path: Path) -> None:
+    uv = shutil.which("uv")
+    assert uv is not None and WHEEL is not None
+    pip = [uv, "run", "--no-project", "--with", "pip", "--python", sys.executable, "pip"]
+    pip += ["install", "-q", "--target", "app", str(Path(WHEEL).resolve())]
+    subprocess.run(pip, cwd=tmp_path, check=True)
+    code = "import os, snowhook; snowhook.validate_title('x'); os.chdir('app'); "
+    code += "assert snowhook.validate_title('feat: add login').passed; print(snowhook.__file__)"
+    # A relative path, as some bundled apps use.
+    done = subprocess.run(
+        [sys.executable, "-S", "-c", code],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": "app"},
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "app" in Path(done.stdout.strip()).parts
+
+
+@pytest.mark.skipif(WHEEL is None, reason="SNOWHOOK_WHEEL is not set")
 def test_a_new_project_blocks_a_bad_commit(tmp_path: Path) -> None:
     uv = shutil.which("uv")
     assert uv is not None and WHEEL is not None

@@ -389,10 +389,7 @@ fn github_format_writes_annotations_and_the_job_summary() {
 
     let text = run("feat(api): add login").expect(0);
     assert!(!text.contains("::error"), "{text}");
-    assert!(
-        repo.read_path(&summary)
-            .contains("The pull request title passed")
-    );
+    assert!(repo.read_path(&summary).contains("Pull request title: ok"));
 }
 
 #[test]
