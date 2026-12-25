@@ -2,7 +2,8 @@ use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use anstream::{eprintln, println};
 use clap::builder::PossibleValuesParser;
@@ -76,8 +77,6 @@ enum Command {
         write: bool,
     },
 }
-
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
     let command = Cli::parse().command;
@@ -302,7 +301,7 @@ fn run(hook: &str, all_files: bool, verbose: bool, args: &[OsString]) -> Result<
         eprintln!("snowhook: snowhook.toml has no commands for {name}, so it was skipped.");
         return Ok(true);
     };
-    ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst))
+    let interrupted = listen_for_stop()
         .map_err(|error| Error::new(format!("cannot listen for Ctrl+C: {error}")))?;
     let stdin = read_stdin(name, args)?;
     let run = Run {
@@ -312,12 +311,32 @@ fn run(hook: &str, all_files: bool, verbose: bool, args: &[OsString]) -> Result<
         args,
         stdin: stdin.as_deref(),
         all_files,
-        interrupted: &INTERRUPTED,
+        interrupted: &interrupted,
     };
     let mut progress = progress::Progress::new(name, hook, verbose);
     let report = run.execute(|event| progress.on_event(event))?;
     progress.finish(&report);
     Ok(report.passed())
+}
+
+/// Becomes true on Ctrl+C, Ctrl+\, a closed terminal or `kill`. Commands run in their own process
+/// group, so none of these would reach them if Snowhook just ended.
+#[cfg(unix)]
+fn listen_for_stop() -> std::io::Result<Arc<AtomicBool>> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+    let stop = Arc::new(AtomicBool::new(false));
+    for signal in [SIGINT, SIGQUIT, SIGHUP, SIGTERM] {
+        signal_hook::flag::register(signal, Arc::clone(&stop))?;
+    }
+    Ok(stop)
+}
+
+#[cfg(not(unix))]
+fn listen_for_stop() -> std::result::Result<Arc<AtomicBool>, ctrlc::Error> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    ctrlc::set_handler(move || flag.store(true, std::sync::atomic::Ordering::SeqCst))?;
+    Ok(stop)
 }
 
 /// Git sends these two hooks data on stdin, and always gives them arguments as well. Without
