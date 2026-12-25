@@ -1,10 +1,11 @@
 //! Writes, updates and removes hook scripts without ever losing someone else's hook.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+use tempfile::NamedTempFile;
 
 use crate::config::{Config, HookName};
 use crate::error::{Error, Result};
@@ -12,6 +13,7 @@ use crate::git::Repo;
 
 const MARKER: &str = "# Managed by Snowhook.";
 const FOLDER_NOTE: &str = "# Also looks in: ";
+const CHECKSUM_NOTE: &str = "# Checksum: ";
 
 /// Where a package manager puts the program, relative to the folder it was run in.
 const PROGRAMS: [&str; 3] = [
@@ -32,10 +34,13 @@ pub enum Action {
     Removed,
     /// The hook was removed and this backup put back.
     Restored(String),
+    /// Someone added to Snowhook's script, so that copy was kept under this file name.
+    EditsSaved(String),
 }
 
 /// What `install` is about to do. Nothing is written until [`Plan::apply`].
 pub struct Plan {
+    repo: Repo,
     hooks_dir: PathBuf,
     /// Extra folders that hold the program, relative to the repository root.
     folders: BTreeSet<String>,
@@ -55,11 +60,12 @@ impl Plan {
             .collect();
         let mut conflicts = Vec::new();
         for hook in &wanted {
-            if let Existing::Foreign = existing(&hooks_dir, *hook)? {
+            if let Existing::Foreign | Existing::Edited = existing(&hooks_dir, *hook)? {
                 conflicts.push(*hook);
             }
         }
         Ok(Plan {
+            repo: repo.clone(),
             folders: program_folders(repo, &hooks_dir, dir)?,
             hooks_dir,
             wanted,
@@ -71,7 +77,7 @@ impl Plan {
         &self.hooks_dir
     }
 
-    /// Hooks that exist and were not written by Snowhook.
+    /// Hooks that exist and were not written by Snowhook, or were edited since.
     pub fn conflicts(&self) -> &[HookName] {
         &self.conflicts
     }
@@ -80,23 +86,22 @@ impl Plan {
     pub fn apply(&self, replace: impl Fn(HookName) -> bool) -> Result<Vec<(HookName, Action)>> {
         fs::create_dir_all(&self.hooks_dir)
             .map_err(|error| cannot("create", &self.hooks_dir, &error))?;
+        let _lock = lock(&self.repo)?;
         let mut actions = Vec::new();
         for hook in HookName::ALL {
             let existing = existing(&self.hooks_dir, *hook)?;
             if !self.wanted.contains(hook) {
-                if let Existing::Ours(_) = existing {
-                    actions.push((*hook, remove(&self.hooks_dir, *hook)?));
-                }
+                actions.extend(
+                    remove(&self.hooks_dir, *hook, existing)?.map(|action| (*hook, action)),
+                );
                 continue;
             }
             let script = script(*hook, &self.folders);
             let action = match existing {
                 Existing::Ours(current) if current == script => Action::UpToDate,
-                Existing::Foreign if !replace(*hook) => Action::Kept,
-                Existing::Foreign => {
-                    let backup = back_up(&self.hooks_dir, *hook)?;
-                    write_script(&self.hooks_dir, *hook, &script)?;
-                    Action::BackedUp(backup)
+                Existing::Foreign | Existing::Edited if !replace(*hook) => Action::Kept,
+                Existing::Foreign | Existing::Edited => {
+                    Action::BackedUp(replace_with_backup(&self.hooks_dir, *hook, &script)?)
                 }
                 Existing::Ours(_) | Existing::Missing => {
                     write_script(&self.hooks_dir, *hook, &script)?;
@@ -112,18 +117,35 @@ impl Plan {
 /// Removes every hook Snowhook wrote and restores the newest backup of each.
 pub fn uninstall(repo: &Repo) -> Result<Vec<(HookName, Action)>> {
     let hooks_dir = own_hooks_dir(repo)?;
+    let _lock = lock(repo)?;
     let mut actions = Vec::new();
     for hook in HookName::ALL {
-        if let Existing::Ours(_) = existing(&hooks_dir, *hook)? {
-            actions.push((*hook, remove(&hooks_dir, *hook)?));
-        }
+        let existing = existing(&hooks_dir, *hook)?;
+        actions.extend(remove(&hooks_dir, *hook, existing)?.map(|action| (*hook, action)));
     }
     Ok(actions)
+}
+
+/// Makes installs that run at the same time take turns. The lock ends when the file is closed.
+fn lock(repo: &Repo) -> Result<File> {
+    let path = repo.common_dir()?.join("snowhook.lock");
+    let open = || {
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        file.lock()?;
+        Ok(file)
+    };
+    open().map_err(|error| cannot("lock", &path, &error))
 }
 
 enum Existing {
     Missing,
     Ours(String),
+    /// Written by Snowhook, then changed by someone else.
+    Edited,
     Foreign,
 }
 
@@ -133,70 +155,154 @@ fn existing(hooks_dir: &Path, hook: HookName) -> Result<Existing> {
         return Ok(Existing::Missing);
     }
     match fs::read(&path) {
-        Ok(bytes) => Ok(match String::from_utf8(bytes) {
-            Ok(text) if text.lines().take(5).any(|line| line.starts_with(MARKER)) => {
-                Existing::Ours(text)
-            }
-            _ => Existing::Foreign,
-        }),
-        // A broken symlink is still someone's hook.
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            Ok(
+                if !text.lines().take(5).any(|line| line.starts_with(MARKER)) {
+                    Existing::Foreign
+                } else if with_checksum(&without_checksum(&text)) == text {
+                    Existing::Ours(text)
+                } else {
+                    Existing::Edited
+                },
+            )
+        }
+        // A folder or a broken symlink is still someone's.
+        Err(_) if path.is_dir() => Ok(Existing::Foreign),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Existing::Foreign),
         Err(error) => Err(cannot("read", &path, &error)),
     }
+}
+
+/// Adds a line that shows later whether someone changed the script.
+fn with_checksum(script: &str) -> String {
+    // FNV-1a. It only has to notice edits, and must stay the same in every version.
+    let hash = script
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    let after_marker = script
+        .match_indices('\n')
+        .nth(1)
+        .map_or(script.len(), |(at, _)| at + 1);
+    let (head, tail) = script.split_at(after_marker);
+    format!("{head}{CHECKSUM_NOTE}{hash:016x}\n{tail}")
+}
+
+fn without_checksum(script: &str) -> String {
+    script
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with(CHECKSUM_NOTE))
+        .collect()
 }
 
 fn is_present(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-fn backup_name(hook: HookName, number: u32) -> String {
-    match number {
-        1 => format!("{hook}.snowhook-backup"),
-        _ => format!("{hook}.snowhook-backup.{number}"),
+/// The number in `<name>`, `<name>.2`, `<name>.3` and so on, of the newest copy.
+fn newest_copy(hooks_dir: &Path, name: &str) -> Option<u32> {
+    let files = fs::read_dir(hooks_dir).ok()?.flatten();
+    files
+        .filter_map(|file| {
+            let file = file.file_name();
+            let rest = file.to_str()?.strip_prefix(name)?;
+            if rest.is_empty() {
+                Some(1)
+            } else {
+                rest.strip_prefix('.')?.parse().ok()
+            }
+        })
+        .max()
+}
+
+fn numbered(name: &str, number: u32) -> String {
+    if number == 1 {
+        name.to_owned()
+    } else {
+        format!("{name}.{number}")
     }
 }
 
-/// Moves the hook aside. A rename keeps its mode, and moves a symlink rather than its target.
-fn back_up(hooks_dir: &Path, hook: HookName) -> Result<String> {
-    let name = (1..)
-        .map(|number| backup_name(hook, number))
-        .find(|name| !is_present(&hooks_dir.join(name)))
-        .expect("there is always a free number");
+/// A name after every copy that exists, so nothing is overwritten.
+fn free_name(hooks_dir: &Path, name: &str) -> String {
+    numbered(
+        name,
+        newest_copy(hooks_dir, name).map_or(1, |number| number + 1),
+    )
+}
+
+fn backup_name(hook: HookName) -> String {
+    format!("{hook}.snowhook-backup")
+}
+
+/// Moves the hook aside and puts the script in its place. A rename keeps the hook's mode, and
+/// moves a symlink rather than its target.
+fn replace_with_backup(hooks_dir: &Path, hook: HookName, script: &str) -> Result<String> {
     let path = hooks_dir.join(hook.as_str());
-    fs::rename(&path, hooks_dir.join(&name)).map_err(|error| cannot("back up", &path, &error))?;
+    // Written first: if the disk is full, the old hook has not been touched yet.
+    let file = prepare_script(hooks_dir, script).map_err(|error| cannot("write", &path, &error))?;
+    let name = free_name(hooks_dir, &backup_name(hook));
+    let backup = hooks_dir.join(&name);
+    fs::rename(&path, &backup).map_err(|error| cannot("back up", &path, &error))?;
+    if let Err(error) = file.persist(&path) {
+        let _ = fs::rename(&backup, &path);
+        return Err(cannot("write", &path, &error.error));
+    }
     Ok(name)
 }
 
-fn remove(hooks_dir: &Path, hook: HookName) -> Result<Action> {
+/// Removes Snowhook's script and restores the newest backup. Someone else's hook is left alone.
+fn remove(hooks_dir: &Path, hook: HookName, existing: Existing) -> Result<Option<Action>> {
     let path = hooks_dir.join(hook.as_str());
-    fs::remove_file(&path).map_err(|error| cannot("remove", &path, &error))?;
-    let newest = (1..)
-        .map(|number| backup_name(hook, number))
-        .take_while(|name| is_present(&hooks_dir.join(name)))
-        .last();
-    let Some(backup) = newest else {
-        return Ok(Action::Removed);
+    let edits = match existing {
+        Existing::Missing | Existing::Foreign => return Ok(None),
+        Existing::Ours(_) => None,
+        Existing::Edited => {
+            let name = free_name(hooks_dir, &format!("{hook}.snowhook-edited"));
+            fs::rename(&path, hooks_dir.join(&name))
+                .map_err(|error| cannot("move", &path, &error))?;
+            Some(name)
+        }
     };
-    fs::rename(hooks_dir.join(&backup), &path).map_err(|error| cannot("restore", &path, &error))?;
-    Ok(Action::Restored(backup))
+    let backup = newest_copy(hooks_dir, &backup_name(hook))
+        .map(|number| numbered(&backup_name(hook), number));
+    match &backup {
+        // This replaces the script in one step, so the hook is never missing.
+        Some(backup) => fs::rename(hooks_dir.join(backup), &path)
+            .map_err(|error| cannot("restore", &path, &error))?,
+        None if edits.is_none() => {
+            fs::remove_file(&path).map_err(|error| cannot("remove", &path, &error))?;
+        }
+        None => {}
+    }
+    Ok(Some(match (edits, backup) {
+        (Some(edits), _) => Action::EditsSaved(edits),
+        (None, Some(backup)) => Action::Restored(backup),
+        (None, None) => Action::Removed,
+    }))
 }
 
 /// Writes to a temporary file first, so Git never sees half a script.
 fn write_script(hooks_dir: &Path, hook: HookName, script: &str) -> Result<()> {
     let path = hooks_dir.join(hook.as_str());
-    let write = || -> io::Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(hooks_dir)?;
-        file.write_all(script.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.as_file()
-                .set_permissions(fs::Permissions::from_mode(0o755))?;
-        }
-        file.persist(&path).map_err(|error| error.error)?;
-        Ok(())
-    };
-    write().map_err(|error| cannot("write", &path, &error))
+    prepare_script(hooks_dir, script)
+        .and_then(|file| file.persist(&path).map_err(|error| error.error))
+        .map(drop)
+        .map_err(|error| cannot("write", &path, &error))
+}
+
+fn prepare_script(hooks_dir: &Path, script: &str) -> io::Result<NamedTempFile> {
+    let mut file = NamedTempFile::new_in(hooks_dir)?;
+    file.write_all(script.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(file)
 }
 
 fn cannot(verb: &str, path: &Path, error: &io::Error) -> Error {
@@ -206,40 +312,49 @@ fn cannot(verb: &str, path: &Path, error: &io::Error) -> Error {
 /// The hooks folder, unless other repositories may share it.
 fn own_hooks_dir(repo: &Repo) -> Result<PathBuf> {
     let hooks_dir = repo.hooks_dir()?;
+    let common_dir = repo.common_dir()?;
     let hooks = resolve(&hooks_dir);
-    if hooks.starts_with(resolve(&repo.root)) || hooks.starts_with(resolve(&repo.common_dir()?)) {
+    let contains_hooks = |folder: &Path| hooks.starts_with(resolve(folder));
+    let problem = if repo.hooks_path_is_global() {
+        "which your Git settings use for every repository"
+    } else if contains_hooks(&repo.root)
+        || contains_hooks(&common_dir)
+        || repo
+            .worktrees()?
+            .iter()
+            .any(|folder| contains_hooks(folder))
+    {
         return Ok(hooks_dir);
-    }
+    } else {
+        "which is outside this repository"
+    };
     Err(Error::new(format!(
-        "Git uses the hooks folder {}, which is outside this repository.\n\
+        "Git uses the hooks folder {}, {problem}.\n\
          Other repositories may share it, so Snowhook will not change it.\n\
-         This usually comes from the core.hooksPath setting. See where it is set:\n\
+         This comes from the core.hooksPath setting, or from a symlink. See where it is set:\n\
          \n    git config --show-origin --get core.hooksPath\n\
          \nTo give this repository its own hooks folder, run this and install again:\n\
-         \n    git config --local core.hooksPath .git/hooks",
-        hooks_dir.display()
+         \n    git config --local core.hooksPath \"{}\"",
+        hooks_dir.display(),
+        common_dir.join("hooks").display()
     )))
 }
 
-/// Follows symlinks as far as the path exists, and keeps the rest as it is.
+/// Follows symlinks and `..` the way the system does. Parts that do not exist yet are kept.
 fn resolve(path: &Path) -> PathBuf {
-    let mut missing: Vec<OsString> = Vec::new();
-    let mut current = path;
-    loop {
-        if let Ok(found) = current.canonicalize() {
-            return missing
-                .iter()
-                .rev()
-                .fold(found, |path, part| path.join(part));
-        }
-        match (current.parent(), current.file_name()) {
-            (Some(parent), Some(name)) => {
-                missing.push(name.to_owned());
-                current = parent;
+    let mut resolved = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                resolved.pop();
             }
-            _ => return path.to_owned(),
+            part => resolved.push(part),
+        }
+        if let Ok(found) = resolved.canonicalize() {
+            resolved = found;
         }
     }
+    resolved
 }
 
 /// Folders below the root that hold the program: those around `dir`, and any recorded earlier.
@@ -283,10 +398,10 @@ fn script(hook: HookName, folders: &BTreeSet<String>) -> String {
         .collect();
     let dirs: String = folders
         .iter()
-        .map(|folder| format!(" '{}'", folder.replace('\'', r"'\''")))
+        .map(|folder| format!(" './{}'", folder.replace('\'', r"'\''")))
         .collect();
     let programs = PROGRAMS.join(" ");
-    format!(
+    with_checksum(&format!(
         r#"#!/bin/sh
 {MARKER} Do not edit: `snowhook install` rewrites this file.
 # https://github.com/eflandlord/snowhook
@@ -322,5 +437,5 @@ fi
 
 exec "$bin" run {hook} -- "$@"
 "#
-    )
+    ))
 }

@@ -121,7 +121,7 @@ fn install(force: bool) -> Result<bool> {
     } else if !plan.conflicts().is_empty() {
         let names: Vec<_> = plan.conflicts().iter().map(|hook| hook.as_str()).collect();
         return Err(Error::new(format!(
-            "these hooks already exist and were not made by Snowhook: {}\n\
+            "these hooks were not made by Snowhook, or were edited since: {}\n\
              Nothing was changed. Run `snowhook install --force` to back them up and replace them.",
             names.join(", ")
         )));
@@ -167,6 +167,9 @@ fn report(hook: HookName, action: &Action) {
             println!("{hook}: kept your existing hook, so Snowhook does not run for it")
         }
         Action::Removed => println!("{hook}: removed"),
+        Action::EditsSaved(copy) => {
+            println!("{hook}: removed. It had been edited, so a copy was saved as {copy}")
+        }
         Action::Restored(backup) => println!("{hook}: removed, and {backup} was put back"),
     }
 }

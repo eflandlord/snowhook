@@ -60,6 +60,34 @@ impl Repo {
         self.rev_parse_path(&["--git-common-dir"])
     }
 
+    /// The top folder of every working copy of this repository.
+    pub fn worktrees(&self) -> Result<Vec<PathBuf>> {
+        let output = git(&self.root, ["worktree", "list", "--porcelain"])?;
+        Ok(output
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| line.strip_prefix(b"worktree "))
+            .map(|path| path_from_bytes(trim_newline(path)))
+            .collect())
+    }
+
+    /// Whether `core.hooksPath` names one fixed folder for every repository of this user.
+    pub fn hooks_path_is_global(&self) -> bool {
+        let args = [
+            "config",
+            "--type=path",
+            "--show-scope",
+            "--get",
+            "core.hooksPath",
+        ];
+        let Ok(output) = git(&self.root, args) else {
+            return false;
+        };
+        let output = String::from_utf8_lossy(trim_newline(&output)).into_owned();
+        output.split_once('\t').is_some_and(|(scope, path)| {
+            matches!(scope, "global" | "system") && Path::new(path).has_root()
+        })
+    }
+
     fn rev_parse_path(&self, args: &[&str]) -> Result<PathBuf> {
         let output = git(&self.root, ["rev-parse"].iter().chain(args))?;
         Ok(self.root.join(path_from_bytes(trim_newline(&output))))
@@ -117,16 +145,22 @@ impl Repo {
             }
             PostCommit if self.exists("HEAD^") => self.between("HEAD^".as_ref(), "HEAD".as_ref()),
             PostCommit => self.between(&self.empty_tree()?, "HEAD".as_ref()),
+            // Git passes 1 for `merge --squash`, which stages the result without a commit.
+            PostMerge if args.first().is_some_and(|squash| squash == "1") => self.staged_files(),
             PostMerge if self.exists("ORIG_HEAD") => {
                 self.between("ORIG_HEAD".as_ref(), "HEAD".as_ref())
             }
             PostCheckout if args.len() >= 2 => {
-                // After a clone or in a new worktree, Git gives zeros as the old commit.
-                if is_zeros(args[0].as_encoded_bytes()) {
-                    self.between(&self.empty_tree()?, &args[1])
-                } else {
-                    self.between(&args[0], &args[1])
-                }
+                // Zeros stand for no commit: the old one after a clone, the new one when
+                // switching to an orphan branch.
+                let commit = |id: &OsString| {
+                    if is_zeros(id.as_encoded_bytes()) {
+                        self.empty_tree()
+                    } else {
+                        Ok(id.clone())
+                    }
+                };
+                self.between(&commit(&args[0])?, &commit(&args[1])?)
             }
             PrePush => self.pushed_files(args.first(), stdin),
             _ => self.tracked_files(),
@@ -146,8 +180,9 @@ impl Repo {
         remotes.push(remote.map_or(OsStr::new("*"), |name| name.as_os_str()));
         let mut files = BTreeMap::new();
         for line in String::from_utf8_lossy(stdin).lines() {
-            let fields: Vec<_> = line.split(' ').collect();
-            let [_, local, _, remote] = fields[..] else {
+            // From the right, because the local name can be an expression with spaces.
+            let fields: Vec<_> = line.rsplitn(4, ' ').collect();
+            let [remote, _, local, _] = fields[..] else {
                 continue;
             };
             if is_zeros(local.as_bytes()) {
@@ -170,7 +205,7 @@ impl Repo {
         revisions.extend(known.map(OsString::from));
         // Commits come newest first, so the first mention of a file is how it ended up.
         let mut files = BTreeMap::new();
-        for change in self.changes(["log", "--format="], revisions)? {
+        for change in self.changes(LOG, revisions)? {
             files.entry(change.path).or_insert(change.deleted);
         }
         Ok(files
@@ -180,6 +215,12 @@ impl Repo {
     }
 
     fn between(&self, old: &OsStr, new: &OsStr) -> Result<Vec<Change>> {
+        for revision in [old, new] {
+            if revision.as_encoded_bytes().starts_with(b"-") {
+                let revision = revision.to_string_lossy();
+                return Err(Error::new(format!("`{revision}` is not a commit")));
+            }
+        }
         self.changes(["diff"], [old.to_owned(), new.to_owned()])
     }
 
@@ -229,20 +270,31 @@ impl Unstaged {
     }
 }
 
+/// Lists the files of each commit. `-c` adds what a merge changed by hand, and nothing that
+/// came unchanged from either side.
+const LOG: [&str; 4] = ["log", "--format=", "-c", "--no-show-signature"];
+
 /// The mode Git gives a submodule.
 const SUBMODULE: &[u8] = b"160000";
 
 /// Reads `:<old mode> <new mode> <old id> <new id> <status>` NUL `<path>` NUL, repeated.
+/// A merge has one more colon, mode and ID, and a letter of status for each parent.
 fn parse_raw(output: &[u8]) -> Vec<Change> {
     let mut changes = Vec::new();
     let mut parts = output.split(|byte| *byte == 0);
     while let Some(part) = parts.next() {
-        let Some(header) = part.trim_ascii_start().strip_prefix(b":") else {
+        let part = part.trim_ascii_start();
+        let colons = part.iter().take_while(|byte| **byte == b':').count();
+        if colons == 0 {
             continue;
-        };
+        }
         let Some(path) = parts.next() else { break };
-        let fields: Vec<_> = header.split(|byte| *byte == b' ').collect();
-        if fields.iter().take(2).any(|mode| *mode == SUBMODULE) {
+        let fields: Vec<_> = part[colons..].split(|byte| *byte == b' ').collect();
+        if fields
+            .iter()
+            .take(colons + 1)
+            .any(|mode| *mode == SUBMODULE)
+        {
             continue;
         }
         changes.push(Change {
@@ -253,10 +305,17 @@ fn parse_raw(output: &[u8]) -> Vec<Change> {
     changes
 }
 
+/// `None` for anything that is not a normal file or a symlink, such as a pipe.
 fn hash_file(path: &Path) -> Option<u64> {
-    let content = std::fs::read(path).ok()?;
+    let kind = path.symlink_metadata().ok()?.file_type();
     let mut hasher = DefaultHasher::new();
-    content.hash(&mut hasher);
+    if kind.is_symlink() {
+        std::fs::read_link(path).ok()?.hash(&mut hasher);
+    } else if kind.is_file() {
+        std::fs::read(path).ok()?.hash(&mut hasher);
+    } else {
+        return None;
+    }
     Some(hasher.finish())
 }
 

@@ -75,8 +75,11 @@ fn staged_files_are_separate_arguments_whatever_their_name() {
         "plain.txt",
         "with space.txt",
         "-dash.txt",
+        "@at.txt",
         "$(touch pwned).txt",
         "it's.txt",
+        "[id].txt",
+        "i.txt",
         "ünï.txt",
     ];
     if cfg!(unix) {
@@ -102,7 +105,7 @@ fn staged_files_are_separate_arguments_whatever_their_name() {
 
     let text = repo.snowhook(&["run", "pre-commit"]).expect(1);
     for name in names {
-        let shown = if name.starts_with('-') {
+        let shown = if name.starts_with(['-', '@']) {
             format!("[./{name}]")
         } else {
             format!("[{name}]")
@@ -456,7 +459,16 @@ fn a_background_process_does_not_hold_up_the_hook() {
         "",
     ));
     let start = std::time::Instant::now();
-    repo.snowhook(&["run", "pre-commit"]).expect(0);
+    // Not through a pipe: on Windows the background process inherits it, which would keep this
+    // test waiting even though Snowhook is done.
+    let status = repo
+        .command(BIN, &repo.root)
+        .args(["run", "pre-commit"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
     assert!(
         start.elapsed().as_secs() < 10,
         "waited for the background process"
@@ -551,4 +563,229 @@ fn the_first_commit_lists_its_files_in_a_sha256_repository() {
     repo.commit_all("first");
     let text = repo.snowhook(&["run", "post-commit"]).expect(1);
     assert!(text.contains("[a.txt]\n[snowhook.toml]"), "{text}");
+}
+
+#[test]
+fn shell_lines_keep_their_quotes_and_backslashes() {
+    let repo = Repo::with_config(&shell(
+        "pre-commit",
+        "x",
+        r#"printf '<%s>' 'a\\b' "it's" 'say "hi"' '*' 'c:\dir\'"#,
+        "",
+    ));
+    let text = repo.snowhook(&["run", "pre-commit", "-v"]).expect(0);
+    assert!(
+        text.contains(r#"<a\\b><it's><say "hi"><*><c:\dir\>"#),
+        "{text}"
+    );
+}
+
+#[test]
+fn pre_push_sees_what_a_merge_commit_changed_by_hand() {
+    let repo = repo_with_remote(&shell("pre-push", "names", PRINT_FILES, ""));
+    repo.git(&["switch", "-q", "-c", "topic"]);
+    repo.write("old.rs", "topic");
+    repo.commit_all("topic");
+    repo.git(&["switch", "-q", "main"]);
+    repo.write("old.rs", "main");
+    repo.write("main-only.rs", "main");
+    repo.commit_all("main");
+    repo.git(&["push", "-q", "--no-verify", "origin", "main", "topic"]);
+    repo.git(&["switch", "-q", "topic"]);
+    assert_ne!(repo.git_in(&repo.root, &["merge", "main"]).code, 0);
+    repo.write("old.rs", "both");
+    repo.commit_all("merged");
+    let text = repo.git_in(&repo.root, &["push", "origin", "topic"]).text;
+    assert!(text.contains("[old.rs]"), "{text}");
+    assert!(
+        !text.contains("main-only"),
+        "the remote already has that commit: {text}"
+    );
+}
+
+#[test]
+fn pre_push_ignores_signature_output() {
+    let repo = repo_with_remote(&shell("pre-push", "names", PRINT_FILES, ""));
+    let key = repo.home.path().join("key");
+    let made = repo
+        .command("ssh-keygen", &repo.root)
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    for (name, value) in [
+        ("gpg.format", "ssh"),
+        ("user.signingKey", key.to_str().unwrap()),
+        ("commit.gpgSign", "true"),
+        ("log.showSignature", "true"),
+    ] {
+        repo.git(&["config", name, value]);
+    }
+    repo.write("signed.txt", "x");
+    repo.commit_all("signed");
+    let text = repo.git_in(&repo.root, &["push", "origin", "main"]).text;
+    assert!(text.contains("[signed.txt]"), "{text}");
+}
+
+#[test]
+fn post_merge_after_a_squash_uses_the_staged_files() {
+    let repo = Repo::with_config(&shell("post-merge", "names", PRINT_FILES, ""));
+    repo.commit_all("first");
+    repo.git(&["switch", "-q", "-c", "topic"]);
+    repo.write("topic.txt", "x");
+    repo.commit_all("topic");
+    repo.git(&["switch", "-q", "main"]);
+    repo.snowhook(&["install"]).expect(0);
+    let text = repo
+        .git_in(&repo.root, &["merge", "--squash", "topic"])
+        .text;
+    assert!(text.contains("[topic.txt]"), "{text}");
+}
+
+#[test]
+fn switching_to_an_orphan_branch_works() {
+    let repo = Repo::new();
+    repo.write("a.txt", "x");
+    repo.commit_all("first");
+    repo.write(
+        "snowhook.toml",
+        &shell("post-checkout", "x", "true", "glob = \"**/*.txt\""),
+    );
+    repo.snowhook(&["install"]).expect(0);
+    repo.git(&["switch", "--orphan", "fresh"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_that_wants_the_terminal_fails_instead_of_hanging() {
+    // Reading the terminal from a hook makes the system send this same signal.
+    let repo = Repo::with_config(&shell(
+        "pre-commit",
+        "asks",
+        "kill -TTIN $$; echo resumed",
+        "",
+    ));
+    let start = std::time::Instant::now();
+    let text = repo.snowhook(&["run", "pre-commit"]).expect(1);
+    assert!(start.elapsed().as_secs() < 8);
+    assert!(text.contains("tried to use the terminal"), "{text}");
+}
+
+#[test]
+fn hook_arguments_are_never_read_as_shell_code() {
+    let repo = Repo::with_config(&shell(
+        "pre-rebase",
+        "x",
+        "cat <<END\n{hook_args}\nEND\necho {hook_args}",
+        "",
+    ));
+    let text = repo
+        .snowhook(&[
+            "run",
+            "pre-rebase",
+            "-v",
+            "--",
+            "$(touch pwned)`touch pwned`",
+            "'; touch pwned; '",
+        ])
+        .expect(0);
+    assert!(
+        text.contains("$(touch pwned)`touch pwned` '; touch pwned; '"),
+        "{text}"
+    );
+    assert!(!repo.exists("pwned"));
+}
+
+#[test]
+fn a_hook_argument_is_never_read_as_a_git_option() {
+    let repo = Repo::with_config(&shell("post-checkout", "x", "true", "glob = \"*\""));
+    repo.commit_all("first");
+    repo.write("important", "keep me");
+    repo.snowhook(&[
+        "run",
+        "post-checkout",
+        "--",
+        "--output=important",
+        "HEAD",
+        "1",
+    ])
+    .expect(2);
+    assert_eq!(repo.read("important"), "keep me");
+}
+
+#[test]
+fn pre_push_understands_a_source_with_spaces() {
+    let repo = repo_with_remote(&shell("pre-push", "names", PRINT_FILES, ""));
+    repo.write("new.txt", "x");
+    repo.commit_all("add a file");
+    let text = repo
+        .git_in(
+            &repo.root,
+            &["push", "origin", "HEAD^{/add a}:refs/heads/x"],
+        )
+        .text;
+    assert!(text.contains("[new.txt]"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_edited_symlink_to_a_pipe_does_not_hang() {
+    let repo = Repo::with_config(&shell("pre-commit", "x", "true", ""));
+    std::os::unix::fs::symlink("elsewhere", repo.root.join("link")).unwrap();
+    repo.commit_all("first");
+    let pipe = repo.home.path().join("pipe");
+    assert!(
+        repo.command("mkfifo", &repo.root)
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_file(repo.root.join("link")).unwrap();
+    std::os::unix::fs::symlink(&pipe, repo.root.join("link")).unwrap();
+    let mut child = repo
+        .command(BIN, &repo.root)
+        .args(["run", "pre-commit"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed().as_secs() > 5 {
+            child.kill().unwrap();
+            panic!("Snowhook is reading the pipe");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stopping_gives_every_process_time_to_finish_its_work() {
+    // The inner process cleans up when asked. Its parent shell ends at once.
+    let inner = "trap \"sleep 0.5; echo saved > file\" TERM; echo > ready; sleep 30 & wait; wait";
+    let repo = Repo::with_config(&shell(
+        "pre-commit",
+        "slow",
+        &format!("sh -c '{inner}'; true"),
+        "",
+    ));
+    let mut child = repo
+        .command(BIN, &repo.root)
+        .args(["run", "pre-commit"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while !repo.exists("ready") {
+        assert!(start.elapsed().as_secs() < 10, "the command never started");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    assert_eq!(repo.read("file"), "saved\n");
 }

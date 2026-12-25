@@ -114,11 +114,20 @@ impl Script {
         }
     }
 
-    /// The shell line with files as `"$@"` and Git's hook arguments quoted in place.
-    pub(crate) fn shell_line(line: &str, quoted_hook_args: &str) -> String {
+    /// The shell line, with files as `"$@"` and each of Git's hook arguments as a variable.
+    /// A shell never reads the value of a variable as code, wherever it stands.
+    pub(crate) fn shell_line(line: &str, hook_args: usize) -> String {
+        let variables: Vec<_> = (1..=hook_args)
+            .map(|number| format!("\"${{{}}}\"", hook_arg_variable(number)))
+            .collect();
         line.replace(STAGED_FILES, "\"$@\"")
-            .replace(HOOK_ARGS, quoted_hook_args)
+            .replace(HOOK_ARGS, &variables.join(" "))
     }
+}
+
+/// The variable that holds one of Git's hook arguments for a shell line, counted from 1.
+pub(crate) fn hook_arg_variable(number: usize) -> String {
+    format!("SNOWHOOK_ARG_{number}")
 }
 
 /// Decides which files a command cares about.
@@ -384,9 +393,12 @@ fn parse_script(run: &str, shell: bool) -> std::result::Result<Script, String> {
         for placeholder in [STAGED_FILES, HOOK_ARGS] {
             let alone = |c: char| c.is_whitespace() || ";&|()<>".contains(c);
             for (start, _) in run.match_indices(placeholder) {
-                let before = run[..start].chars().next_back();
+                let before = &run[..start];
                 let after = run[start + placeholder.len()..].chars().next();
-                if !before.is_none_or(alone) || !after.is_none_or(alone) {
+                if ends_inside_quotes(before)
+                    || !before.chars().next_back().is_none_or(alone)
+                    || !after.is_none_or(alone)
+                {
                     return Err(not_alone(placeholder));
                 }
             }
@@ -405,6 +417,24 @@ fn parse_script(run: &str, shell: bool) -> std::result::Result<Script, String> {
         })
         .collect::<std::result::Result<_, _>>()
         .map(Script::Direct)
+}
+
+/// Whether a shell would still be inside quotes at the end of this text.
+fn ends_inside_quotes(text: &str) -> bool {
+    let mut quote = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(open), c) if open == c => quote = None,
+            // A backslash protects the next character, except in single quotes.
+            (None | Some('"'), '\\') => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    quote.is_some()
 }
 
 fn not_alone(placeholder: &str) -> String {

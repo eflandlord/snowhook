@@ -5,13 +5,13 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as Process, ExitStatus, Stdio};
+use std::process::{Child, Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::{Command, Hook, HookName, Script, Word};
+use crate::config::{Command, Hook, HookName, Script, Word, hook_arg_variable};
 use crate::error::{Error, Result};
 use crate::git::{Change, Repo};
 
@@ -258,16 +258,30 @@ impl Run<'_> {
         for batch in batches(files, argument_limit(&program.path)) {
             let mut process = Process::new(&program.path);
             for argument in &program.arguments {
-                match argument {
-                    Argument::Fixed(argument) => process.arg(argument),
-                    Argument::Files => process.args(batch),
+                let arguments = match argument {
+                    Argument::Fixed(argument) => std::slice::from_ref(argument),
+                    Argument::Files => batch,
                 };
+                if program.is_shell {
+                    add_shell_arguments(&mut process, arguments);
+                } else {
+                    process.args(arguments);
+                }
             }
             process.current_dir(&job.dir).envs(&job.command.env);
+            if program.is_shell {
+                for (index, argument) in self.args.iter().enumerate() {
+                    process.env(hook_arg_variable(index + 1), argument);
+                }
+            }
             match self.run_process(process, &mut output) {
-                Ok(Some(exit)) if exit.success() => {}
-                Ok(Some(exit)) => status = Status::Failed(describe(exit)),
-                Ok(None) => return (Status::Interrupted, output),
+                Ok(End::Success) => {}
+                Ok(End::Failure(reason)) => status = Status::Failed(reason),
+                Ok(End::WantsTerminal) => {
+                    let problem = "it tried to use the terminal, which a hook cannot do";
+                    return (Status::Failed(problem.into()), output);
+                }
+                Ok(End::Interrupted) => return (Status::Interrupted, output),
                 Err(error) => {
                     let problem = format!("cannot run {}: {error}", program.path.display());
                     return (Status::Failed(problem), output);
@@ -286,14 +300,7 @@ impl Run<'_> {
             .or_else(|| std::env::var_os("PATH"));
         match &command.run {
             Script::Shell(line) => {
-                let quoted: Vec<_> = self
-                    .args
-                    .iter()
-                    .map(|argument| {
-                        format!("'{}'", argument.to_string_lossy().replace('\'', r"'\''"))
-                    })
-                    .collect();
-                let line = Script::shell_line(line, &quoted.join(" "));
+                let line = Script::shell_line(line, self.args.len());
                 let shell = find_shell(path.as_deref(), &dir)
                     .ok_or("`sh` was not found. On Windows it comes with Git for Windows")?;
                 // The second "sh" becomes $0, so the files start at $1.
@@ -302,6 +309,7 @@ impl Run<'_> {
                 arguments.push(Argument::Files);
                 Ok(Program {
                     path: shell,
+                    is_shell: true,
                     arguments,
                 })
             }
@@ -328,20 +336,19 @@ impl Run<'_> {
                         name.to_string_lossy()
                     )
                 })?;
-                Ok(Program { path, arguments })
+                Ok(Program {
+                    path,
+                    is_shell: false,
+                    arguments,
+                })
             }
         }
     }
 
-    /// Runs one process to its end. `None` means it was stopped by Ctrl+C.
-    ///
+    /// Runs one process to its end.     ///
     /// Output and stdin go through temporary files rather than pipes. A background process that
     /// outlives the command would keep a pipe open and hang the hook.
-    fn run_process(
-        &self,
-        mut process: Process,
-        output: &mut Vec<u8>,
-    ) -> io::Result<Option<ExitStatus>> {
+    fn run_process(&self, mut process: Process, output: &mut Vec<u8>) -> io::Result<End> {
         let mut captured = tempfile::tempfile()?;
         process
             .stdout(captured.try_clone()?)
@@ -356,21 +363,27 @@ impl Run<'_> {
             process.process_group(0);
         }
         let mut child = process.spawn()?;
-        let exit = self.wait(&mut child)?;
+        let end = self.wait(&mut child)?;
         captured.rewind()?;
         captured.read_to_end(output)?;
-        Ok(exit)
+        Ok(end)
     }
 
-    fn wait(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
+    fn wait(&self, child: &mut Child) -> io::Result<End> {
         let mut pause = Duration::from_millis(1);
         loop {
-            if let Some(exit) = child.try_wait()? {
-                return Ok((!self.stopping()).then_some(exit));
-            }
+            let end = poll(child)?;
             if self.stopping() {
-                stop(child)?;
-                return Ok(None);
+                stop(child, end.is_some_and(|end| end != End::WantsTerminal))?;
+                return Ok(End::Interrupted);
+            }
+            match end {
+                Some(End::WantsTerminal) => {
+                    stop(child, false)?;
+                    return Ok(End::WantsTerminal);
+                }
+                Some(end) => return Ok(end),
+                None => {}
             }
             thread::sleep(pause);
             pause = (pause * 2).min(Duration::from_millis(20));
@@ -378,8 +391,48 @@ impl Run<'_> {
     }
 }
 
+/// How a process ended.
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    Success,
+    /// The reason, such as "exit code 1".
+    Failure(String),
+    /// The system paused it, because a background process may not use the terminal.
+    WantsTerminal,
+    Interrupted,
+}
+
+/// How the process ended, or `None` while it runs. The standard library cannot see that a process
+/// was paused, and a paused process would hang the hook without a word.
+#[cfg(unix)]
+fn poll(child: &mut Child) -> io::Result<Option<End>> {
+    use nix::sys::signal::Signal;
+    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+    let status = waitpid(
+        process_id(child)?,
+        Some(WaitPidFlag::WNOHANG | WaitPidFlag::WUNTRACED),
+    )?;
+    Ok(match status {
+        WaitStatus::Exited(_, 0) => Some(End::Success),
+        WaitStatus::Exited(_, code) => Some(End::Failure(format!("exit code {code}"))),
+        WaitStatus::Signaled(_, signal, _) => Some(End::Failure(format!("stopped by {signal}"))),
+        WaitStatus::Stopped(_, Signal::SIGTTIN | Signal::SIGTTOU) => Some(End::WantsTerminal),
+        _ => None,
+    })
+}
+
+#[cfg(not(unix))]
+fn poll(child: &mut Child) -> io::Result<Option<End>> {
+    Ok(child.try_wait()?.map(|exit| match exit.code() {
+        _ if exit.success() => End::Success,
+        Some(code) => End::Failure(format!("exit code {code}")),
+        None => End::Failure("no exit code".into()),
+    }))
+}
+
 struct Program {
     path: PathBuf,
+    is_shell: bool,
     arguments: Vec<Argument>,
 }
 
@@ -388,29 +441,68 @@ enum Argument {
     Files,
 }
 
-/// Asks the command and everything it started to stop, then forces it after [`GRACE`].
-fn stop(child: &mut Child) -> io::Result<()> {
+#[cfg(not(windows))]
+fn add_shell_arguments(process: &mut Process, arguments: &[OsString]) {
+    process.args(arguments);
+}
+
+/// The `sh` of Git for Windows splits its command line with its own rules. Unlike other programs,
+/// it gives meaning to single quotes, and to wildcards that are not in quotes.
+#[cfg(windows)]
+fn add_shell_arguments(process: &mut Process, arguments: &[OsString]) {
+    use std::os::windows::process::CommandExt;
+    for argument in arguments {
+        let text = argument.to_string_lossy();
+        let escaped = text.replace('\\', r"\\").replace('"', "\\\"");
+        process.raw_arg(format!("\"{escaped}\""));
+    }
+}
+
+/// Asks the command and everything it started to stop, then forces it after [`GRACE`]. A process
+/// that outlives its parent gets the same time, because it may be in the middle of a file.
+fn stop(child: &mut Child, mut ended: bool) -> io::Result<()> {
     ask_to_stop(child);
     let deadline = Instant::now() + GRACE;
-    while Instant::now() < deadline && child.try_wait()?.is_none() {
+    loop {
+        ended = ended || matches!(poll(child)?, Some(End::Success | End::Failure(_)));
+        if ended && !group_is_alive(child) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            force_stop(child);
+            if ended {
+                return Ok(());
+            }
+        }
         thread::sleep(Duration::from_millis(10));
     }
-    force_stop(child);
-    child.wait()?;
-    Ok(())
+}
+
+#[cfg(unix)]
+fn process_id(child: &Child) -> io::Result<nix::unistd::Pid> {
+    i32::try_from(child.id())
+        .map(nix::unistd::Pid::from_raw)
+        .map_err(io::Error::other)
 }
 
 #[cfg(unix)]
 fn signal_group(child: &Child, signal: nix::sys::signal::Signal) {
-    if let Ok(id) = i32::try_from(child.id()) {
+    if let Ok(id) = process_id(child) {
         // Fails only when the whole group is already gone.
-        let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(id), signal);
+        let _ = nix::sys::signal::killpg(id, signal);
     }
+}
+
+#[cfg(unix)]
+fn group_is_alive(child: &Child) -> bool {
+    process_id(child).is_ok_and(|id| nix::sys::signal::killpg(id, None).is_ok())
 }
 
 #[cfg(unix)]
 fn ask_to_stop(child: &Child) {
     signal_group(child, nix::sys::signal::Signal::SIGTERM);
+    // A paused process only notices the request once it continues.
+    signal_group(child, nix::sys::signal::Signal::SIGCONT);
 }
 
 #[cfg(unix)]
@@ -423,24 +515,17 @@ fn force_stop(child: &mut Child) {
 fn ask_to_stop(_: &Child) {}
 
 #[cfg(not(unix))]
+fn group_is_alive(_: &Child) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
 fn force_stop(child: &mut Child) {
     let id = child.id().to_string();
     let _ = Process::new("taskkill")
         .args(["/T", "/F", "/PID", &id])
         .output();
     let _ = child.kill();
-}
-
-fn describe(exit: ExitStatus) -> String {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = exit.signal() {
-            return format!("stopped by signal {signal}");
-        }
-    }
-    exit.code()
-        .map_or_else(|| "failed".into(), |code| format!("exit code {code}"))
 }
 
 fn file_with(bytes: &[u8]) -> io::Result<File> {
@@ -450,10 +535,15 @@ fn file_with(bytes: &[u8]) -> io::Result<File> {
     Ok(file)
 }
 
-/// A file called `-x` would be read as an option, so it becomes `./-x`.
+/// Programs read `-x` as an option, and some read `@x` as a list of arguments. `./-x` is safe.
 fn as_argument(path: &Path) -> OsString {
-    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
-        Path::new(".").join(path).into_os_string()
+    if matches!(
+        path.as_os_str().as_encoded_bytes().first(),
+        Some(b'-' | b'@')
+    ) {
+        let mut argument = OsString::from("./");
+        argument.push(path);
+        argument
     } else {
         path.as_os_str().to_owned()
     }

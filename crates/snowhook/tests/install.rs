@@ -322,7 +322,13 @@ fn snowhook_0_skips_every_hook() {
 
 /// Runs a commit with no SNOWHOOK_BIN, so the script has to find the program itself.
 fn commit_searching_for_snowhook(repo: &Repo) -> common::Run {
+    // On Windows, Cargo puts the folder with the tested program on the PATH.
+    let path = std::env::var_os("PATH").unwrap();
+    let folders = std::env::split_paths(&path).filter(|folder| {
+        !folder.join("snowhook").exists() && !folder.join("snowhook.exe").exists()
+    });
     repo.command("git", &repo.root)
+        .env("PATH", std::env::join_paths(folders).unwrap())
         .env_remove("SNOWHOOK_BIN")
         .args(["commit", "--allow-empty", "-m", "x"])
         .output()
@@ -419,4 +425,212 @@ fn an_unmarked_hook_is_left_alone_by_uninstall_even_with_a_backup() {
     repo.snowhook(&["uninstall"]).expect(0);
     assert_eq!(repo.read(".git/hooks/pre-commit"), other);
     assert_eq!(repo.read(".git/hooks/pre-commit.snowhook-backup"), OWN_HOOK);
+}
+
+/// Writes to the global Git settings of this test only.
+fn set_global(repo: &Repo, key: &str, value: &str) {
+    repo.git(&["config", "--global", key, value]);
+}
+
+#[test]
+fn refuses_a_folder_inside_this_repository_that_every_repository_uses() {
+    // As in a dotfiles repository that holds the hooks for the whole machine.
+    let repo = Repo::with_config(&passing());
+    set_global(
+        &repo,
+        "core.hooksPath",
+        repo.root.join("hooks").to_str().unwrap(),
+    );
+    let text = repo.snowhook(&["install", "--force"]).expect(2);
+    assert!(text.contains("every repository"), "{text}");
+    assert!(!repo.exists("hooks/pre-commit"));
+}
+
+#[test]
+fn accepts_a_global_hooks_path_that_is_relative() {
+    let repo = Repo::with_config(&passing());
+    set_global(&repo, "core.hooksPath", ".githooks");
+    repo.snowhook(&["install"]).expect(0);
+    assert!(repo.exists(".githooks/pre-commit"));
+}
+
+#[test]
+fn the_advice_for_a_shared_folder_works_in_worktrees() {
+    let repo = Repo::with_config(&failing());
+    repo.commit_all("first");
+    let shared = repo.home.path().join("shared-hooks");
+    fs::create_dir(&shared).unwrap();
+    set_global(&repo, "core.hooksPath", shared.to_str().unwrap());
+    let text = repo.snowhook(&["install"]).expect(2);
+    let advice = text
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("git config --local core.hooksPath ")
+        })
+        .unwrap();
+    repo.git(&[
+        "config",
+        "--local",
+        "core.hooksPath",
+        advice.trim_matches('"'),
+    ]);
+    repo.snowhook(&["install"]).expect(0);
+
+    let worktree = repo.home.path().join("linked");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "linked",
+        worktree.to_str().unwrap(),
+    ]);
+    let run = repo.git_in(&worktree, &["commit", "--allow-empty", "-m", "x"]);
+    assert!(run.text.contains("blocked-by-snowhook"), "{}", run.text);
+    repo.snowhook_in(&worktree, &["install"]).expect(0);
+}
+
+#[test]
+fn a_worktree_may_use_a_folder_in_the_main_working_copy() {
+    let repo = Repo::with_config(&passing());
+    repo.commit_all("first");
+    repo.git(&[
+        "config",
+        "core.hooksPath",
+        repo.root.join(".githooks").to_str().unwrap(),
+    ]);
+    let worktree = repo.home.path().join("linked");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "linked",
+        worktree.to_str().unwrap(),
+    ]);
+    repo.snowhook_in(&worktree, &["install"]).expect(0);
+    assert!(repo.exists(".githooks/pre-commit"));
+}
+
+#[test]
+fn installs_at_the_same_time_never_lose_a_hook() {
+    let hooks = [
+        "pre-commit",
+        "pre-push",
+        "post-merge",
+        "post-commit",
+        "commit-msg",
+        "pre-rebase",
+    ];
+    let config: String = hooks
+        .iter()
+        .map(|hook| shell(hook, "x", "true", ""))
+        .collect();
+    let repo = Repo::with_config(&config);
+    for _ in 0..12 {
+        for hook in hooks {
+            repo.write_script(&format!(".git/hooks/{hook}"), OWN_HOOK);
+        }
+        let running: Vec<_> = (0..8)
+            .map(|_| {
+                let mut command = repo.command(common::BIN, &repo.root);
+                command
+                    .args(["install", "--force"])
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for mut child in running {
+            assert!(child.wait().unwrap().success());
+        }
+        repo.snowhook(&["uninstall"]).expect(0);
+        for hook in hooks {
+            assert_eq!(repo.read(&format!(".git/hooks/{hook}")), OWN_HOOK, "{hook}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_install_leaves_the_existing_hook_working() {
+    let repo = Repo::with_config(&passing());
+    repo.write_script(".git/hooks/pre-commit", OWN_HOOK);
+    // A file size limit of zero stands in for a full disk.
+    let output = repo
+        .command("sh", &repo.root)
+        .args([
+            "-c",
+            "trap '' XFSZ; ulimit -f 0; exec \"$SNOWHOOK_BIN\" install --force",
+        ])
+        .output()
+        .unwrap();
+    common::Run::from(output).expect(2);
+    assert_eq!(repo.read(".git/hooks/pre-commit"), OWN_HOOK);
+}
+
+#[test]
+fn an_edited_snowhook_hook_is_never_thrown_away() {
+    let repo = Repo::with_config(&passing());
+    repo.snowhook(&["install"]).expect(0);
+    let edited = repo.read(".git/hooks/pre-commit") + "# added by another tool\n";
+    repo.write_script(".git/hooks/pre-commit", &edited);
+    let text = repo.snowhook(&["install"]).expect(2);
+    assert!(text.contains("edited"), "{text}");
+    repo.snowhook(&["install", "--force"]).expect(0);
+    assert_eq!(repo.read(".git/hooks/pre-commit.snowhook-backup"), edited);
+
+    let repo = Repo::with_config(&passing());
+    repo.write_script(".git/hooks/pre-commit", OWN_HOOK);
+    repo.snowhook(&["install", "--force"]).expect(0);
+    let edited = repo.read(".git/hooks/pre-commit") + "# added by another tool\n";
+    repo.write_script(".git/hooks/pre-commit", &edited);
+    let text = repo.snowhook(&["uninstall"]).expect(0);
+    assert!(text.contains("pre-commit.snowhook-edited"), "{text}");
+    assert_eq!(repo.read(".git/hooks/pre-commit"), OWN_HOOK);
+    assert_eq!(repo.read(".git/hooks/pre-commit.snowhook-edited"), edited);
+}
+
+#[test]
+fn a_subfolder_that_starts_with_a_dash_works() {
+    let repo = Repo::with_config(&passing());
+    fake(&repo, "-web/node_modules/.bin/snowhook");
+    repo.snowhook_in(&repo.root.join("-web"), &["install"])
+        .expect(0);
+    let text = commit_searching_for_snowhook(&repo).text;
+    assert!(
+        text.contains("found -web/node_modules/.bin/snowhook"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_folder_with_the_name_of_a_hook_does_not_stop_the_install() {
+    let repo = Repo::with_config(&passing());
+    fs::create_dir_all(repo.root.join(".git/hooks/post-checkout")).unwrap();
+    repo.snowhook(&["install"]).expect(0);
+    assert!(repo.exists(".git/hooks/pre-commit"));
+    repo.snowhook(&["uninstall"]).expect(0);
+    assert!(repo.exists(".git/hooks/post-checkout"));
+}
+
+#[test]
+fn the_newest_backup_is_found_even_when_an_older_one_was_deleted() {
+    let repo = Repo::with_config(&passing());
+    repo.write_script(".git/hooks/pre-commit", "#!/bin/sh\n# first\n");
+    repo.snowhook(&["install", "--force"]).expect(0);
+    repo.write_script(".git/hooks/pre-commit", OWN_HOOK);
+    repo.snowhook(&["install", "--force"]).expect(0);
+    fs::remove_file(repo.root.join(".git/hooks/pre-commit.snowhook-backup")).unwrap();
+    repo.snowhook(&["uninstall"]).expect(0);
+    assert_eq!(repo.read(".git/hooks/pre-commit"), OWN_HOOK);
+}
+
+#[test]
+fn a_hooks_path_that_climbs_out_through_a_missing_folder_is_refused() {
+    let repo = Repo::with_config(&passing());
+    repo.git(&["config", "core.hooksPath", "missing/../../shared"]);
+    repo.snowhook(&["install"]).expect(2);
+    assert!(!repo.home.path().join("shared").exists());
 }

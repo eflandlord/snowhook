@@ -21,4 +21,4 @@ toml = "1.2.3"
 which = "8.0.7"
 
 [target."cfg(unix)".dependencies]
-nix = { version = "0.32.0", features = ["signal"] }
+nix = { version = "0.32.0", features = ["process", "signal"] }

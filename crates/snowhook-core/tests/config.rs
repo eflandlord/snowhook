@@ -187,6 +187,16 @@ fn rejects_values_that_cannot_work() {
             "`{staged_files}` must stand on its own",
         ),
         (
+            "shell = true\nrun = \"sh -c 'echo {staged_files} end'\"",
+            4,
+            "`{staged_files}` must stand on its own",
+        ),
+        (
+            "shell = true\nrun = 'echo \"a \\\" {hook_args} b\"'",
+            4,
+            "`{hook_args}` must stand on its own",
+        ),
+        (
             "run = \"eslint {staged_file}\"",
             3,
             "Did you mean `{staged_files}`?",
@@ -212,4 +222,17 @@ fn rejects_two_commands_with_the_same_name() {
 #[test]
 fn braces_that_are_not_placeholders_are_left_alone() {
     Config::parse(&command("run = \"echo ${HOME} {a,b} {}\""), "snowhook.toml").unwrap();
+}
+
+#[test]
+fn a_placeholder_after_a_closed_quote_is_fine() {
+    for run in [
+        r#"echo 'it' "is" {staged_files}"#,
+        r"echo it\'s {staged_files}",
+        r#"echo "\\" {staged_files}"#,
+    ] {
+        let text =
+            format!("[[hooks.pre-commit.commands]]\nname = 'x'\nshell = true\nrun = '''{run}'''\n");
+        Config::parse(&text, "snowhook.toml").unwrap();
+    }
 }
