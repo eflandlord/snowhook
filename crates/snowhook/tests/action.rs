@@ -153,7 +153,10 @@ fn a_pull_request_from_a_deleted_account_is_checked() {
 /// The files the Action checks out must include every place that can hold a template.
 #[test]
 fn the_action_checks_out_every_template() {
-    let action = fs::read_to_string(script("action.yml")).unwrap();
+    // Git may have checked it out with Windows line endings.
+    let action = fs::read_to_string(script("action.yml"))
+        .unwrap()
+        .replace('\r', "");
     let (_, patterns) = action.split_once("sparse-checkout: |\n").unwrap();
     let patterns: String = patterns
         .lines()
