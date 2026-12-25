@@ -14,6 +14,7 @@ use crate::error::{Error, Result};
 pub struct Repo {
     /// The top folder of this working copy.
     pub root: PathBuf,
+    ignores_env: bool,
 }
 
 /// A file touched by a change. `path` is relative to the repository root.
@@ -29,7 +30,17 @@ pub struct Unstaged(BTreeMap<PathBuf, Option<u64>>);
 impl Repo {
     /// Finds the repository around `dir`. `None` when there is none, or Git is not installed.
     pub fn discover(dir: &Path) -> Result<Option<Self>> {
-        let output = match git_command(dir)
+        Self::find(dir, false)
+    }
+
+    /// Like `discover`, but only the folder counts. Git tells its hooks with GIT_DIR and others
+    /// which repository they are for, and what a hook starts may be about another one.
+    pub fn discover_by_folder(dir: &Path) -> Result<Option<Self>> {
+        Self::find(dir, true)
+    }
+
+    fn find(dir: &Path, ignores_env: bool) -> Result<Option<Self>> {
+        let output = match git_command(dir, ignores_env)
             .args(["rev-parse", "--show-toplevel"])
             .output()
         {
@@ -46,7 +57,13 @@ impl Repo {
         }
         Ok(Some(Repo {
             root: path_from_bytes(trim_newline(&output.stdout)),
+            ignores_env,
         }))
+    }
+
+    fn git(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Vec<u8>> {
+        let mut command = git_command(&self.root, self.ignores_env);
+        run_git(command.args(args))
     }
 
     /// Where Git looks for hooks. It may not exist yet.
@@ -62,7 +79,7 @@ impl Repo {
 
     /// The top folder of every working copy of this repository.
     pub fn worktrees(&self) -> Result<Vec<PathBuf>> {
-        let output = git(&self.root, ["worktree", "list", "--porcelain"])?;
+        let output = self.git(["worktree", "list", "--porcelain"])?;
         Ok(output
             .split(|byte| *byte == b'\n')
             .filter_map(|line| line.strip_prefix(b"worktree "))
@@ -79,7 +96,7 @@ impl Repo {
             "--get",
             "core.hooksPath",
         ];
-        let Ok(output) = git(&self.root, args) else {
+        let Ok(output) = self.git(args) else {
             return false;
         };
         let output = String::from_utf8_lossy(trim_newline(&output)).into_owned();
@@ -89,13 +106,57 @@ impl Repo {
     }
 
     fn rev_parse_path(&self, args: &[&str]) -> Result<PathBuf> {
-        let output = git(&self.root, ["rev-parse"].iter().chain(args))?;
+        let output = self.git(["rev-parse"].iter().chain(args))?;
         Ok(self.root.join(path_from_bytes(trim_newline(&output))))
+    }
+
+    /// Files with one of these names, in any folder and tracked or not, unless they are ignored.
+    pub fn find_files(&self, names: &[&str]) -> Result<Vec<PathBuf>> {
+        let patterns = names.iter().map(|name| format!(":(glob)**/{name}"));
+        let fixed = [
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ];
+        let output = self.git(fixed.map(String::from).into_iter().chain(patterns))?;
+        let mut files: Vec<_> = output
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(path_from_bytes)
+            // A tracked file may have been deleted.
+            .filter(|path| self.root.join(path).is_file())
+            .collect();
+        files.sort();
+        files.dedup();
+        Ok(files)
+    }
+
+    pub fn has_remote(&self) -> bool {
+        self.git(["remote"]).is_ok_and(|names| !names.is_empty())
+    }
+
+    /// Whether a tracked file with this name contains `text`.
+    pub fn tracks_file_with(&self, name: &str, text: &str) -> bool {
+        let pattern = format!(":(glob)**/{name}");
+        // The files on disk, so that a change that is not staged counts.
+        self.git([
+            "grep",
+            "--quiet",
+            "--fixed-strings",
+            "-e",
+            text,
+            "--",
+            &pattern,
+        ])
+        .is_ok()
     }
 
     /// Every tracked file, without submodules.
     pub fn tracked_files(&self) -> Result<Vec<Change>> {
-        let output = git(&self.root, ["ls-files", "--stage", "-z"])?;
+        let output = self.git(["ls-files", "--stage", "-z"])?;
         let mut files: Vec<Change> = output
             .split(|byte| *byte == 0)
             .filter(|entry| !entry.is_empty() && !entry.starts_with(SUBMODULE))
@@ -177,7 +238,7 @@ impl Repo {
     pub fn keeps_comments(&self) -> bool {
         // This is how Git tells its hooks that no editor opens.
         std::env::var_os("GIT_EDITOR").is_some_and(|editor| editor == ":")
-            && !git(&self.root, ["config", "--get", "commit.cleanup"])
+            && !self.git(["config", "--get", "commit.cleanup"])
                 .is_ok_and(|mode| trim_newline(&mode) == b"strip")
             // A rebase adds comments of its own to squashed commits, and removes them.
             && !self
@@ -190,7 +251,7 @@ impl Repo {
         let configured = ["core.commentString", "core.commentChar"]
             .iter()
             .find_map(|key| {
-                let value = git(&self.root, ["config", "--get", key]).ok()?;
+                let value = self.git(["config", "--get", key]).ok()?;
                 let value = String::from_utf8_lossy(trim_newline(&value)).into_owned();
                 (!value.is_empty() && value != "auto").then_some(value)
             });
@@ -256,13 +317,14 @@ impl Repo {
 
     /// The ID of a tree with no files. It depends on the repository's hash format.
     fn empty_tree(&self) -> Result<OsString> {
-        let id = git(&self.root, ["hash-object", "-t", "tree", "--stdin"])?;
+        let id = self.git(["hash-object", "-t", "tree", "--stdin"])?;
         Ok(path_from_bytes(trim_newline(&id)).into_os_string())
     }
 
     fn exists(&self, revision: &str) -> bool {
         let commit = format!("{revision}^{{commit}}");
-        git(&self.root, ["rev-parse", "--quiet", "--verify", &commit]).is_ok()
+        self.git(["rev-parse", "--quiet", "--verify", &commit])
+            .is_ok()
     }
 
     fn changes<const N: usize>(
@@ -274,7 +336,7 @@ impl Repo {
         args.extend(["--raw", "-z", "--no-renames", "--no-ext-diff"].map(OsString::from));
         args.extend(revisions);
         args.push("--".into());
-        Ok(parse_raw(&git(&self.root, args)?))
+        Ok(parse_raw(&self.git(args)?))
     }
 }
 
@@ -353,8 +415,20 @@ fn is_zeros(id: &[u8]) -> bool {
     !id.is_empty() && id.iter().all(|byte| *byte == b'0')
 }
 
-fn git_command(dir: &Path) -> Command {
+fn git_command(dir: &Path, ignores_env: bool) -> Command {
     let mut command = Command::new("git");
+    if ignores_env {
+        for name in [
+            "DIR",
+            "COMMON_DIR",
+            "WORK_TREE",
+            "INDEX_FILE",
+            "OBJECT_DIRECTORY",
+            "PREFIX",
+        ] {
+            command.env_remove(format!("GIT_{name}"));
+        }
+    }
     command
         .current_dir(dir)
         // Without this, reading the status could rewrite the index while Git is using it.
@@ -363,9 +437,7 @@ fn git_command(dir: &Path) -> Command {
     command
 }
 
-fn git(dir: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Vec<u8>> {
-    let mut command = git_command(dir);
-    command.args(args);
+fn run_git(command: &mut Command) -> Result<Vec<u8>> {
     let Output {
         status,
         stdout,

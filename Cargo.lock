@@ -447,6 +447,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "snowhook-auto"
+version = "0.1.0"
+dependencies = [
+ "snowhook-core",
+]
+
+[[package]]
 name = "snowhook-core"
 version = "0.1.0"
 dependencies = [

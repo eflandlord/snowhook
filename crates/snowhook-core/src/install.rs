@@ -38,6 +38,20 @@ pub enum Action {
     EditsSaved(String),
 }
 
+/// What is wrong with a hook that should run, or should not be there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flaw {
+    Missing,
+    /// Snowhook's script, but not the one `install` would write now.
+    Outdated,
+    Foreign,
+    Edited,
+    /// Git skips hooks that are not executable.
+    NotExecutable,
+    /// Snowhook's script for a hook that snowhook.toml no longer has.
+    Leftover,
+}
+
 /// A hook to install, and what its script has to call.
 struct Wanted {
     name: HookName,
@@ -95,8 +109,79 @@ impl Plan {
         &self.conflicts
     }
 
+    /// Everything that `apply` would change or leave broken.
+    pub fn flaws(&self) -> Result<Vec<(HookName, Flaw)>> {
+        let mut flaws = Vec::new();
+        for hook in HookName::ALL {
+            let wanted = self.wanted.iter().find(|wanted| wanted.name == *hook);
+            let flaw = match (existing(&self.hooks_dir, *hook)?, wanted) {
+                (Existing::Missing | Existing::Foreign, None) => continue,
+                (Existing::Ours(_) | Existing::Edited, None) => Flaw::Leftover,
+                (Existing::Missing, Some(_)) => Flaw::Missing,
+                (Existing::Foreign, Some(_)) => Flaw::Foreign,
+                (Existing::Edited, Some(_)) => Flaw::Edited,
+                (Existing::Ours(text), Some(wanted)) => {
+                    // Another worktree or folder may have recorded other folders. That is fine
+                    // unless this one needs a folder of its own to find the program.
+                    let recorded: BTreeSet<String> =
+                        recorded_folders(&text).map(str::to_owned).collect();
+                    let is_new = |folder| !recorded.contains(folder);
+                    if text != script(wanted, &recorded)
+                        || self.folders.iter().any(is_new) && self.find_program(&recorded).is_err()
+                    {
+                        Flaw::Outdated
+                    } else if !is_executable(&self.hooks_dir.join(hook.as_str())) {
+                        Flaw::NotExecutable
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            flaws.push((*hook, flaw));
+        }
+        Ok(flaws)
+    }
+
+    /// The program the hooks will start, found the way their script does. The error names what
+    /// they look for in vain.
+    pub fn program(&self) -> std::result::Result<PathBuf, String> {
+        self.find_program(&self.folders)
+    }
+
+    fn find_program(&self, folders: &BTreeSet<String>) -> std::result::Result<PathBuf, String> {
+        let path = std::env::var_os("PATH");
+        if let Some(name) = std::env::var_os("SNOWHOOK_BIN").filter(|name| !name.is_empty()) {
+            return which::which_in(&name, path, &self.repo.root).map_err(|_| {
+                let name = name.to_string_lossy();
+                format!("SNOWHOOK_BIN is set to `{name}`, but there is no program there")
+            });
+        }
+        std::iter::once("")
+            .chain(folders.iter().map(String::as_str))
+            .flat_map(|folder| PROGRAMS.map(|program| self.repo.root.join(folder).join(program)))
+            .find(|program| program.is_file())
+            .or_else(|| which::which_in("snowhook", path, &self.repo.root).ok())
+            .ok_or_else(|| {
+                "the snowhook program is not in node_modules, .venv or on the PATH".into()
+            })
+    }
+
     /// Conflicting hooks are backed up and replaced only when `replace` says so.
     pub fn apply(&self, replace: impl Fn(HookName) -> bool) -> Result<Vec<(HookName, Action)>> {
+        self.write(replace, true)
+    }
+
+    /// Installs what is missing, and removes and replaces nothing. Other worktrees use the same
+    /// hooks folder, and their config may have more hooks than this one.
+    pub fn add(&self) -> Result<Vec<(HookName, Action)>> {
+        self.write(|_| false, false)
+    }
+
+    fn write(
+        &self,
+        replace: impl Fn(HookName) -> bool,
+        removes: bool,
+    ) -> Result<Vec<(HookName, Action)>> {
         fs::create_dir_all(&self.hooks_dir)
             .map_err(|error| cannot("create", &self.hooks_dir, &error))?;
         let _lock = lock(&self.repo)?;
@@ -104,9 +189,10 @@ impl Plan {
         for hook in HookName::ALL {
             let existing = existing(&self.hooks_dir, *hook)?;
             let Some(wanted) = self.wanted.iter().find(|wanted| wanted.name == *hook) else {
-                actions.extend(
-                    remove(&self.hooks_dir, *hook, existing)?.map(|action| (*hook, action)),
-                );
+                if removes {
+                    let action = remove(&self.hooks_dir, *hook, existing)?;
+                    actions.extend(action.map(|action| (*hook, action)));
+                }
                 continue;
             };
             let script = script(wanted, &self.folders);
@@ -125,6 +211,11 @@ impl Plan {
         }
         Ok(actions)
     }
+}
+
+/// CI runs its own checks, and nobody commits there.
+pub fn is_ci() -> bool {
+    std::env::var("CI").is_ok_and(|value| !matches!(value.as_str(), "" | "0" | "false"))
 }
 
 /// Removes every hook Snowhook wrote and restores the newest backup of each.
@@ -353,6 +444,18 @@ fn own_hooks_dir(repo: &Repo) -> Result<PathBuf> {
     )))
 }
 
+#[cfg(unix)]
+pub(crate) fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|file| file.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_executable(_: &Path) -> bool {
+    true
+}
+
 /// Follows symlinks and `..` the way the system does. Parts that do not exist yet are kept.
 fn resolve(path: &Path) -> PathBuf {
     let mut resolved = PathBuf::new();
@@ -389,19 +492,22 @@ fn program_folders(repo: &Repo, hooks_dir: &Path, dir: &Path) -> Result<BTreeSet
             folders.insert(relative);
         }
     }
+    // Every worktree uses the same hooks, so a folder counts when any of them has it.
+    let mut roots = repo.worktrees()?;
+    roots.push(root);
+    let is_used = |folder: &&str| roots.iter().any(|root| holds_program(&root.join(folder)));
     for hook in HookName::ALL {
         if let Existing::Ours(script) = existing(hooks_dir, *hook)? {
-            let recorded = script
-                .lines()
-                .filter_map(|line| line.strip_prefix(FOLDER_NOTE));
-            folders.extend(
-                recorded
-                    .filter(|folder| holds_program(&root.join(folder)))
-                    .map(str::to_owned),
-            );
+            folders.extend(recorded_folders(&script).filter(is_used).map(str::to_owned));
         }
     }
     Ok(folders)
+}
+
+fn recorded_folders(script: &str) -> impl Iterator<Item = &str> {
+    script
+        .lines()
+        .filter_map(|line| line.strip_prefix(FOLDER_NOTE))
 }
 
 fn script(hook: &Wanted, folders: &BTreeSet<String>) -> String {

@@ -9,7 +9,7 @@ use clap::builder::PossibleValuesParser;
 use clap::{Parser, Subcommand};
 use snowhook_core::config::{Config, HookName};
 use snowhook_core::git::Repo;
-use snowhook_core::install::{Action, Plan, uninstall};
+use snowhook_core::install::{Action, Plan, is_ci, uninstall};
 use snowhook_core::messages::check_commit;
 use snowhook_core::runner::Run;
 use snowhook_core::{Error, Result};
@@ -17,6 +17,7 @@ use snowhook_core::{Error, Result};
 mod github;
 mod pr;
 mod progress;
+mod setup;
 
 /// A fast Git hooks manager for Rust, Python and TypeScript/JavaScript projects.
 #[derive(Parser)]
@@ -28,6 +29,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Write a starter snowhook.toml for the tools this project uses
+    Init,
     /// Install the hooks listed in snowhook.toml. Safe to run again at any time
     Install {
         /// Replace existing hooks after backing them up, and install even in CI
@@ -64,6 +67,14 @@ enum Command {
     },
     /// Check the title and body of a pull request
     Pr(pr::Args),
+    /// Find out why hooks do not run, and how to fix it
+    Doctor,
+    /// Move a cargo-husky setup to Snowhook. Only shows the result unless --write is given
+    Migrate {
+        /// Write snowhook.toml
+        #[arg(long)]
+        write: bool,
+    },
 }
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -76,6 +87,7 @@ fn main() -> ExitCode {
         _ => false,
     };
     let result = match command {
+        Command::Init => setup::init(),
         Command::Install { force } => install(force),
         Command::Uninstall => remove(),
         Command::Run {
@@ -86,6 +98,8 @@ fn main() -> ExitCode {
         } => run(&hook, all_files, verbose, &args),
         Command::CommitMsg { file, hook, github } => commit_msg(&file, hook, github),
         Command::Pr(args) => pr::run(&args),
+        Command::Doctor => setup::doctor(),
+        Command::Migrate { write } => setup::migrate(write),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
@@ -107,11 +121,8 @@ fn current_dir() -> Result<PathBuf> {
 }
 
 fn require_repo() -> Result<Repo> {
-    Repo::discover(&current_dir()?)?.ok_or_else(|| Error::new("this is not a Git repository"))
-}
-
-fn is_ci() -> bool {
-    std::env::var("CI").is_ok_and(|value| !matches!(value.as_str(), "" | "0" | "false"))
+    Repo::discover(&current_dir()?)?
+        .ok_or_else(|| Error::new("this is not a Git repository. Run `git init` first"))
 }
 
 fn install(force: bool) -> Result<bool> {

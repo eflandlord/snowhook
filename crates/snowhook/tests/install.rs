@@ -2,11 +2,9 @@ mod common;
 
 use std::fs;
 
-use common::{Repo, make_executable, shell};
+use common::{OWN_HOOK, Repo, make_executable, passing, shell};
 
 const MARKER: &str = "Managed by Snowhook";
-const OWN_HOOK: &str = "#!/bin/sh\n# my own hook\necho mine\n";
-
 fn failing() -> String {
     shell(
         "pre-commit",
@@ -14,10 +12,6 @@ fn failing() -> String {
         "echo blocked-by-snowhook; exit 1",
         "",
     )
-}
-
-fn passing() -> String {
-    shell("pre-commit", "always-passes", "true", "")
 }
 
 #[test]

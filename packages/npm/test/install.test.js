@@ -88,6 +88,7 @@ test("a new project blocks a bad commit, and so does a clone of it", async () =>
   write(".gitignore", "node_modules\n");
   await succeed("git", "add", ".");
   await succeed("git", "commit", "-m", "feat: add login");
+  assert.match(await succeed("npx", "snowhook", "doctor"), /No problems/);
 
   const clone = project();
   await clone.succeed("git", "clone", "-q", root, ".");
