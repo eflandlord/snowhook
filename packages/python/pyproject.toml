@@ -1,0 +1,45 @@
+[build-system]
+requires = ["maturin>=1.17,<2"]
+build-backend = "maturin"
+
+[project]
+name = "snowhook"
+description = "A fast Git hooks manager that also checks commit messages and pull requests"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["git", "hooks", "pre-commit", "conventional-commits"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Version Control :: Git",
+    "Typing :: Typed",
+]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/eflandlord/snowhook"
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "../../crates/snowhook/Cargo.toml"
+module-name = "snowhook"
+python-source = "src"
+strip = true
+
+[dependency-groups]
+dev = ["mypy>=2.5", "pytest>=9.2", "ruff>=0.17"]
+
+[tool.mypy]
+strict = true
+python_version = "3.10"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]

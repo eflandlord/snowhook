@@ -29,6 +29,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+      - run: shellcheck action/*.sh
 
   test:
     name: Test on ${{ matrix.os }}
@@ -45,6 +46,43 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --locked --no-fail-fast
+      # Checks this pull request with the program that was just built.
+      - uses: ./action
+        with:
+          program: ${{ github.workspace }}/target/debug/snowhook${{ runner.os == 'Windows' && '.exe' || '' }}
+
+  python:
+    name: Python ${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10"]
+        include:
+          - os: ubuntu-latest
+            python: "3.14"
+    defaults:
+      run:
+        shell: bash
+        working-directory: packages/python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uvx maturin==1.17.0 build --locked --out dist
+      # Without the project, so the tests use the wheel and not the source folder.
+      - run: |
+          uv venv --python ${{ matrix.python }}
+          uv pip install dist/*.whl --group dev
+          echo "SNOWHOOK_WHEEL=$(echo "$PWD"/dist/*.whl)" >>"$GITHUB_ENV"
+      - run: uv run --no-project pytest
+      - run: uv run --no-project mypy src tests
+      - run: uv run --no-project ruff check . && uv run --no-project ruff format --check .
 
   minimum-rust:
     name: Oldest supported Rust

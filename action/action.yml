@@ -1,0 +1,51 @@
+name: Snowhook
+description: Check pull request titles and bodies, and the commit message after a merge
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  version:
+    description: The Snowhook version to download
+    default: "0.1.0"
+  program:
+    description: The full path of a snowhook program to use instead of a download
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    # The rules come from the base branch, so a pull request cannot weaken its own rules.
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      if: github.event_name != 'merge_group'
+      with:
+        ref: ${{ github.event.pull_request.base.ref || github.sha }}
+        path: .snowhook-rules
+        persist-credentials: false
+        sparse-checkout-cone-mode: false
+        sparse-checkout: |
+          /*
+          !/*/
+          /.github/
+          /docs/
+
+    - if: inputs.program == '' && github.event_name != 'merge_group'
+      shell: bash
+      env:
+        SNOWHOOK_VERSION: ${{ inputs.version }}
+      run: bash "$GITHUB_ACTION_PATH/download.sh"
+
+    - if: inputs.program != ''
+      shell: bash
+      env:
+        PROGRAM: ${{ inputs.program }}
+      run: echo "SNOWHOOK_BIN=$PROGRAM" >>"$GITHUB_ENV"
+
+    - shell: bash
+      run: |
+        [ ! -d .snowhook-rules ] || cd .snowhook-rules
+        bash "$GITHUB_ACTION_PATH/check.sh"
+
+    - if: always()
+      shell: bash
+      run: rm -rf .snowhook-rules

@@ -14,6 +14,7 @@ use snowhook_core::messages::check_commit;
 use snowhook_core::runner::Run;
 use snowhook_core::{Error, Result};
 
+mod github;
 mod pr;
 mod progress;
 

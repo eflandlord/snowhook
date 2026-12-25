@@ -112,6 +112,10 @@ impl Repo {
         fs::write(path, text).unwrap();
     }
 
+    pub fn read_path(&self, path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
     pub fn read(&self, path: &str) -> String {
         fs::read_to_string(self.root.join(path)).unwrap()
     }

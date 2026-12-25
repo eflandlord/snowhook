@@ -337,3 +337,72 @@ fn a_title_may_start_with_a_dash() {
         assert!(text.contains("must start with a type"), "{text}");
     }
 }
+
+#[test]
+fn github_format_writes_annotations_and_the_job_summary() {
+    let repo = Repo::with_config("[messages]\nscopes = [\"api\"]\n[pr.body]\nenabled = true\n");
+    let summary = repo.home.path().join("summary.md");
+    fs::write(&summary, "from an earlier step\n").unwrap();
+    let run = |title: &str| {
+        let output = repo
+            .command(common::BIN, &repo.root)
+            .args([
+                "pr",
+                "--format",
+                "github",
+                "--body-file",
+                "-",
+                "--title",
+                title,
+            ])
+            .env("GITHUB_STEP_SUMMARY", &summary)
+            .output()
+            .unwrap();
+        common::Run::from(output)
+    };
+
+    // GitHub decodes `%0A` as a new line, which could start another command.
+    let text = run("feat(x%0A::stop-commands::y): add login").expect(1);
+    let annotations: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("::error"))
+        .collect();
+    assert_eq!(
+        annotations,
+        [
+            "::error title=Pull request title::unknown scope `x%250A::stop-commands::y`. Use one of: api"
+        ]
+    );
+    let written = repo.read_path(&summary);
+    assert!(written.starts_with("from an earlier step\n"), "{written}");
+    assert!(written.contains("unknown scope"), "{written}");
+
+    let text = run("feature(api): add login").expect(1);
+    assert!(
+        text.contains("Try this instead: feat(api): add login"),
+        "{text}"
+    );
+    assert!(
+        repo.read_path(&summary)
+            .contains("```\nfeat(api): add login\n```")
+    );
+
+    let text = run("feat(api): add login").expect(0);
+    assert!(!text.contains("::error"), "{text}");
+    assert!(
+        repo.read_path(&summary)
+            .contains("The pull request title passed")
+    );
+}
+
+#[test]
+fn github_format_works_without_a_summary_file() {
+    let repo = Repo::new();
+    let text = repo
+        .snowhook(&["pr", "--format", "github", "--title", "Add login"])
+        .expect(1);
+    assert!(
+        text.contains("::error title=Pull request title::"),
+        "{text}"
+    );
+}

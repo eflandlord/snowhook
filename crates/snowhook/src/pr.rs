@@ -11,7 +11,7 @@ use snowhook_core::messages::{Problem, check_title};
 use snowhook_core::pr::{PullRequest, check_body, load_templates};
 use snowhook_core::{Error, Result};
 
-use crate::{decode, read_text};
+use crate::{decode, github, read_text};
 
 #[derive(clap::Args)]
 #[command(group = clap::ArgGroup::new("source").required(true).multiple(true))]
@@ -33,10 +33,12 @@ pub struct Args {
 enum Format {
     Text,
     Json,
+    /// Annotations and a job summary, for GitHub Actions
+    Github,
 }
 
 /// The result for the title or the body.
-enum Part {
+pub enum Part {
     Skipped(String),
     Checked {
         problems: Vec<Problem>,
@@ -137,13 +139,10 @@ pub fn run(args: &Args) -> Result<bool> {
 
     let passed = title.iter().chain(&body).all(Part::passed);
     match args.format {
-        Format::Text => {
-            for (name, part) in [("title", &title), ("body", &body)] {
-                if let Some(part) = part {
-                    part.print(name);
-                }
-            }
-        }
+        Format::Text => given(&title, &body)
+            .iter()
+            .for_each(|(name, part)| part.print(name)),
+        Format::Github => github::report(&given(&title, &body))?,
         Format::Json => {
             let result = json!({
                 "passed": passed,
@@ -154,6 +153,14 @@ pub fn run(args: &Args) -> Result<bool> {
         }
     }
     Ok(passed)
+}
+
+fn given<'a>(title: &'a Option<Part>, body: &'a Option<Part>) -> Vec<(&'static str, &'a Part)> {
+    let parts = [("title", title), ("body", body)];
+    parts
+        .into_iter()
+        .filter_map(|(name, part)| Some((name, part.as_ref()?)))
+        .collect()
 }
 
 fn read_input(args: &Args) -> Result<Input> {
