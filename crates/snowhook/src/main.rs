@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -10,9 +10,11 @@ use clap::{Parser, Subcommand};
 use snowhook_core::config::{Config, HookName};
 use snowhook_core::git::Repo;
 use snowhook_core::install::{Action, Plan, uninstall};
+use snowhook_core::messages::check_commit;
 use snowhook_core::runner::Run;
 use snowhook_core::{Error, Result};
 
+mod pr;
 mod progress;
 
 /// A fast Git hooks manager for Rust, Python and TypeScript/JavaScript projects.
@@ -48,6 +50,15 @@ enum Command {
         #[arg(last = true)]
         args: Vec<OsString>,
     },
+    /// Check a commit message file
+    CommitMsg {
+        file: PathBuf,
+        /// Used by the hook script: skip the check when snowhook.toml has no [messages]
+        #[arg(long, hide = true)]
+        hook: bool,
+    },
+    /// Check the title and body of a pull request
+    Pr(pr::Args),
 }
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -62,6 +73,8 @@ fn main() -> ExitCode {
             verbose,
             args,
         } => run(&hook, all_files, verbose, &args),
+        Command::CommitMsg { file, hook } => commit_msg(&file, hook),
+        Command::Pr(args) => pr::run(&args),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
@@ -183,6 +196,58 @@ fn confirm(question: &str) -> Result<bool> {
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer).map_err(failed)?;
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+fn commit_msg(file: &Path, from_hook: bool) -> Result<bool> {
+    let repo = Repo::discover(&current_dir()?)?;
+    let messages = load_config(repo.as_ref())?.and_then(|config| config.messages);
+    if from_hook && messages.is_none() {
+        eprintln!(
+            "snowhook: there is no [messages] in snowhook.toml here, so the message check was skipped."
+        );
+        return Ok(true);
+    }
+    if from_hook && repo.as_ref().is_some_and(Repo::is_merging) {
+        return Ok(true);
+    }
+    let text = read_text(file)?;
+    let comment = match &repo {
+        Some(repo) if from_hook && repo.keeps_comments() => None,
+        Some(repo) => Some(repo.comment_prefix()),
+        None => Some("#".into()),
+    };
+    let checked = check_commit(&text, &messages.unwrap_or_default(), comment.as_deref());
+    if checked.problems.is_empty() {
+        return Ok(true);
+    }
+    eprintln!("snowhook: the commit message needs a change:");
+    for problem in &checked.problems {
+        eprintln!("  - {}", problem.message);
+    }
+    if let Some(suggestion) = &checked.suggestion {
+        eprintln!("Try this instead:\n  {suggestion}");
+    }
+    Ok(false)
+}
+
+fn read_text(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| Error::new(format!("cannot read {}: {error}", path.display())))?;
+    Ok(decode(&bytes))
+}
+
+/// Some Windows programs start their files with a byte order mark.
+fn decode(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The config of this repository, or of the current folder when it is not in one.
+fn load_config(repo: Option<&Repo>) -> Result<Option<Config>> {
+    match repo {
+        Some(repo) => Config::load(&repo.root),
+        None => Config::load(&current_dir()?),
+    }
 }
 
 fn run(hook: &str, all_files: bool, verbose: bool, args: &[OsString]) -> Result<bool> {

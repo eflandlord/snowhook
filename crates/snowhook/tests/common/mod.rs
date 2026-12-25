@@ -65,7 +65,9 @@ impl Repo {
         let mut command = Command::new(program);
         for (key, _) in std::env::vars_os() {
             let name = key.to_string_lossy();
-            if name.starts_with("GIT_") || name.starts_with("SNOWHOOK") || name == "CI" {
+            // GIT_ also covers what Git sets for hooks, and GITHUB_ what GitHub sets in CI.
+            let prefixes = ["GIT_", "GITHUB_", "SNOWHOOK"];
+            if prefixes.iter().any(|prefix| name.starts_with(prefix)) || name == "CI" {
                 command.env_remove(&key);
             }
         }

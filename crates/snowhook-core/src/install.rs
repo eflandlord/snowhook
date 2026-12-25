@@ -38,13 +38,20 @@ pub enum Action {
     EditsSaved(String),
 }
 
+/// A hook to install, and what its script has to call.
+struct Wanted {
+    name: HookName,
+    checks_message: bool,
+    has_commands: bool,
+}
+
 /// What `install` is about to do. Nothing is written until [`Plan::apply`].
 pub struct Plan {
     repo: Repo,
     hooks_dir: PathBuf,
     /// Extra folders that hold the program, relative to the repository root.
     folders: BTreeSet<String>,
-    wanted: Vec<HookName>,
+    wanted: Vec<Wanted>,
     conflicts: Vec<HookName>,
 }
 
@@ -52,16 +59,22 @@ impl Plan {
     /// `dir` is the folder the person ran `install` from.
     pub fn new(repo: &Repo, config: &Config, dir: &Path) -> Result<Self> {
         let hooks_dir = own_hooks_dir(repo)?;
-        let wanted: Vec<_> = config
-            .hooks
+        let wanted: Vec<_> = HookName::ALL
             .iter()
-            .filter(|(_, hook)| !hook.commands.is_empty())
-            .map(|(name, _)| *name)
+            .map(|name| Wanted {
+                name: *name,
+                checks_message: *name == HookName::CommitMsg && config.messages.is_some(),
+                has_commands: config
+                    .hooks
+                    .get(name)
+                    .is_some_and(|hook| !hook.commands.is_empty()),
+            })
+            .filter(|hook| hook.checks_message || hook.has_commands)
             .collect();
         let mut conflicts = Vec::new();
         for hook in &wanted {
-            if let Existing::Foreign | Existing::Edited = existing(&hooks_dir, *hook)? {
-                conflicts.push(*hook);
+            if let Existing::Foreign | Existing::Edited = existing(&hooks_dir, hook.name)? {
+                conflicts.push(hook.name);
             }
         }
         Ok(Plan {
@@ -90,13 +103,13 @@ impl Plan {
         let mut actions = Vec::new();
         for hook in HookName::ALL {
             let existing = existing(&self.hooks_dir, *hook)?;
-            if !self.wanted.contains(hook) {
+            let Some(wanted) = self.wanted.iter().find(|wanted| wanted.name == *hook) else {
                 actions.extend(
                     remove(&self.hooks_dir, *hook, existing)?.map(|action| (*hook, action)),
                 );
                 continue;
-            }
-            let script = script(*hook, &self.folders);
+            };
+            let script = script(wanted, &self.folders);
             let action = match existing {
                 Existing::Ours(current) if current == script => Action::UpToDate,
                 Existing::Foreign | Existing::Edited if !replace(*hook) => Action::Kept,
@@ -391,7 +404,13 @@ fn program_folders(repo: &Repo, hooks_dir: &Path, dir: &Path) -> Result<BTreeSet
     Ok(folders)
 }
 
-fn script(hook: HookName, folders: &BTreeSet<String>) -> String {
+fn script(hook: &Wanted, folders: &BTreeSet<String>) -> String {
+    let run = format!("exec \"$bin\" run {} -- \"$@\"\n", hook.name);
+    let steps = match (hook.checks_message, hook.has_commands) {
+        (true, true) => format!("\"$bin\" commit-msg --hook \"$1\" || exit $?\n{run}"),
+        (true, false) => "exec \"$bin\" commit-msg --hook \"$1\"\n".into(),
+        (false, _) => run,
+    };
     let notes: String = folders
         .iter()
         .map(|folder| format!("{FOLDER_NOTE}{folder}\n"))
@@ -435,7 +454,6 @@ HELP
   exit 1
 fi
 
-exec "$bin" run {hook} -- "$@"
-"#
+{steps}"#
     ))
 }

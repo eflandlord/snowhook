@@ -16,6 +16,7 @@ anstream = "1.0.1"
 anstyle = "1.0.15"
 clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = { version = "3.5.4", features = ["termination"] }
+serde_json = "1.0.157"
 snowhook-core = { version = "0.1.0", path = "../snowhook-core" }
 
 [dev-dependencies]

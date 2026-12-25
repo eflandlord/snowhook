@@ -465,13 +465,16 @@ fn placeholder_typo(run: &str) -> Option<String> {
     None
 }
 
-fn closest<'a>(word: &str, candidates: &[&'a str]) -> Option<&'a str> {
+pub(crate) fn closest<'a>(word: &str, candidates: &[&'a str]) -> Option<&'a str> {
     candidates
         .iter()
-        .map(|candidate| (strsim::jaro_winkler(word, candidate), *candidate))
-        .filter(|(score, _)| *score > 0.85)
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, candidate)| candidate)
+        // One slip in a short word, such as "fxi", scores low but is still easy to recognise.
+        .filter(|candidate| {
+            strsim::jaro_winkler(word, candidate) > 0.85
+                || word.len() > 2 && strsim::osa_distance(word, candidate) == 1
+        })
+        .max_by(|a, b| strsim::jaro_winkler(word, a).total_cmp(&strsim::jaro_winkler(word, b)))
+        .copied()
 }
 
 /// Rewords serde's unknown key and unknown hook errors and adds a suggestion.
