@@ -236,6 +236,13 @@ impl Repo {
         }
     }
 
+    /// Whether the commit in progress uses an index of its own, as `git commit -a` and
+    /// `git commit <file>` do. Git throws it away when the commit fails.
+    pub fn has_temporary_index(&self) -> bool {
+        std::env::var_os("GIT_INDEX_FILE")
+            .is_some_and(|index| Path::new(&index).file_name() != Some(OsStr::new("index")))
+    }
+
     /// Whether a merge is about to be committed.
     pub fn is_merging(&self) -> bool {
         self.exists("MERGE_HEAD")

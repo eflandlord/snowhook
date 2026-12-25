@@ -63,6 +63,8 @@ pub struct Report {
     pub changed_files: Vec<PathBuf>,
     /// Files that a pre-commit command staged or unstaged without permission.
     pub staged_files: Vec<PathBuf>,
+    /// Whether Git forgets what was staged when the commit fails.
+    pub forgets_staged: bool,
     pub interrupted: bool,
 }
 
@@ -176,6 +178,7 @@ impl Run<'_> {
             outcomes,
             changed_files: changed_files.into_iter().collect(),
             staged_files: staged_files.into_iter().collect(),
+            forgets_staged: self.repo.has_temporary_index(),
             interrupted: self.stopping(),
         })
     }

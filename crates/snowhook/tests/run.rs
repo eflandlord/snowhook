@@ -313,6 +313,33 @@ fn fails_when_a_pre_commit_command_stages_files() {
 }
 
 #[test]
+fn the_advice_after_staging_works_for_every_way_to_commit() {
+    for how in [&["commit", "-am", "y"][..], &["commit", "-m", "y", "a.txt"]] {
+        let repo = Repo::with_config(&shell(
+            "pre-commit",
+            "generator",
+            "echo x > new.txt; git add new.txt",
+            "",
+        ));
+        repo.write("a.txt", "raw\n");
+        repo.commit_all("x");
+        repo.snowhook(&["install"]).expect(0);
+        repo.write("a.txt", "raw again\n");
+        // Git drops what a hook stages here, so there is nothing to see in `git diff --cached`.
+        let run = repo.git_in(&repo.root, how);
+        assert_ne!(run.code, 0, "{}", run.text);
+        assert!(
+            run.text.contains("without `-a`") && !run.text.contains("--cached"),
+            "{}",
+            run.text
+        );
+        repo.git(&["add", "a.txt", "new.txt"]);
+        let run = repo.git_in(&repo.root, &["commit", "-m", "y"]);
+        assert_eq!(run.code, 0, "{}", run.text);
+    }
+}
+
+#[test]
 fn a_command_may_stage_files_when_the_config_says_so() {
     let fix =
         "echo fixed > a.txt; echo fixed > half.txt; git add a.txt half.txt; echo edit >> half.txt";
