@@ -269,3 +269,71 @@ fn json_output_has_a_stable_shape() {
         "skipped"
     );
 }
+
+#[test]
+fn every_merge_is_allowed_whatever_its_message() {
+    let repo = Repo::with_config(MESSAGES);
+    repo.commit_all("first");
+    repo.snowhook(&["install"]).expect(0);
+    repo.git(&["switch", "-q", "-c", "topic"]);
+    commit(&repo, "feat: topic").expect(0);
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&[
+        "merge",
+        "-q",
+        "--no-ff",
+        "-m",
+        "Sync topic into main today",
+        "topic",
+    ]);
+}
+
+#[test]
+fn a_first_line_with_a_hash_is_checked_when_git_keeps_it() {
+    let repo = Repo::with_config(MESSAGES);
+    repo.snowhook(&["install"]).expect(0);
+    let run = commit(&repo, "# Add login\nfeat: x");
+    assert_ne!(run.code, 0, "Git would use the first line: {}", run.text);
+    commit(&repo, "feat: x\n\n## Summary\ntext").expect(0);
+}
+
+#[test]
+fn squashing_commits_in_a_rebase_is_not_blocked() {
+    let repo = Repo::with_config(MESSAGES);
+    commit(&repo, "feat: first").expect(0);
+    repo.snowhook(&["install"]).expect(0);
+    for (file, message) in [
+        ("a", "feat: a"),
+        ("b", "squash! feat: a"),
+        ("c", "fixup! feat: a"),
+    ] {
+        repo.write(file, "x");
+        repo.git(&["add", file]);
+        repo.git(&["commit", "-q", "-m", message]);
+    }
+    let output = repo
+        .command("git", &repo.root)
+        .args(["rebase", "-q", "-i", "--autosquash", "HEAD~3"])
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .env("GIT_EDITOR", "true")
+        .output()
+        .unwrap();
+    Run::from(output).expect(0);
+}
+
+#[test]
+fn a_byte_order_mark_is_ignored() {
+    let repo = Repo::with_config("[pr.body]\nenabled = true\nrequired_sections = [\"Summary\"]\n");
+    repo.write("body.md", "\u{feff}## Summary\r\ntext\r\n");
+    repo.snowhook(&["pr", "--body-file", "body.md"]).expect(0);
+    repo.write("message", "\u{feff}feat: add login\n");
+    repo.snowhook(&["commit-msg", "message"]).expect(0);
+}
+
+#[test]
+fn a_title_may_start_with_a_dash() {
+    for title in ["- add login", "-x", "--help"] {
+        let text = Repo::new().snowhook(&["pr", "--title", title]).expect(1);
+        assert!(text.contains("must start with a type"), "{text}");
+    }
+}

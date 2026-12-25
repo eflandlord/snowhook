@@ -261,3 +261,180 @@ fn breaking_changes_need_details() {
         "only when the title is breaking"
     );
 }
+
+#[test]
+fn a_filled_in_image_or_link_is_not_template_text() {
+    for (section, template, body) in [
+        (
+            "Screenshots",
+            "![image](url)",
+            "![image](https://example.com/1)",
+        ),
+        (
+            "Screenshots",
+            "| Before | After |\n|---|---|\n| ![before]() | ![after]() |",
+            "| Before | After |\n|---|---|\n| ![before](https://example.com/1) | ![after](https://example.com/2) |",
+        ),
+        (
+            "Screenshots",
+            "<img src=\"logo.png\">",
+            "<img width=\"800\" alt=\"login\" src=\"https://example.com/1\" />",
+        ),
+        (
+            "Ticket",
+            "[Ticket](https://example.com/ABC-000)",
+            "[Ticket](https://example.com/ABC-12)",
+        ),
+    ] {
+        let rules = sections(&[section]);
+        let template = format!("## {section}\n\n{template}\n");
+        let body = format!("## {section}\n\n{body}\n");
+        assert_eq!(check(&body, &rules, &template, false), [""; 0], "{body}");
+        assert_eq!(
+            check(&template, &rules, &template, false),
+            ["empty-section"],
+            "{template}"
+        );
+    }
+    let rules = PrBody {
+        enabled: true,
+        require_issue: true,
+        ..PrBody::default()
+    };
+    let link = |number| format!("Closes [#{number}](https://github.com/a/b/issues/{number})");
+    assert_eq!(check(&link(12), &rules, &link(0), false), [""; 0]);
+}
+
+#[test]
+fn text_above_a_line_of_dashes_is_content() {
+    let rules = sections(&["Summary", "Testing"]);
+    let body = "## Summary\nAdds a login page.\n---\n## Testing\nRan the tests.\n---\n";
+    assert_eq!(check(body, &rules, "", false), [""; 0]);
+    let body = "Summary\n---\nAdds a login page.\n\nTesting\n---\n";
+    assert_eq!(check(body, &rules, "", false), ["empty-section"]);
+}
+
+#[test]
+fn names_in_the_config_may_use_markdown() {
+    let label = "I have read the [guide](GUIDE.md) and ran _all_ tests in <b>CI</b>";
+    let rules = PrBody {
+        enabled: true,
+        require_checked: vec![label.into()],
+        required_sections: vec![
+            "Summary:".into(),
+            "What `*x*`_y_?".into(),
+            "⚙️ Testing".into(),
+        ],
+        ..PrBody::default()
+    };
+    let body = format!("## Summary:\na\n## What `*x*`_y_?\nb\n## ⚙ Testing\nc\n\n- [x] {label}\n");
+    assert_eq!(check(&body, &rules, "", false), [""; 0]);
+}
+
+#[test]
+fn a_heading_may_have_an_emoji() {
+    let rules = sections(&["Summary"]);
+    for heading in ["📝 Summary", "Summary 📝", "⚙️ Summary:"] {
+        assert_eq!(
+            check(&format!("## {heading}\ntext"), &rules, "", false),
+            [""; 0],
+            "{heading}"
+        );
+    }
+}
+
+#[test]
+fn a_breaking_change_note_can_be_code_or_start_on_the_next_line() {
+    let rules = PrBody {
+        enabled: true,
+        require_breaking_details: true,
+        ..PrBody::default()
+    };
+    for body in [
+        "BREAKING CHANGE:\nThe config file moved.",
+        "BREAKING CHANGE:\n\n- a\n- b",
+        "BREAKING CHANGE: `Config::load()`",
+        "## ⚠️ Breaking changes\nThe config file moved.",
+    ] {
+        assert_eq!(check(body, &rules, "", true), [""; 0], "{body}");
+    }
+    for body in ["BREAKING CHANGE: -", "BREAKING CHANGE:\n\n## Other\ntext"] {
+        assert_eq!(
+            check(body, &rules, "", true),
+            ["missing-breaking-details"],
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_section_ends_where_another_required_one_starts() {
+    let rules = sections(&["Summary", "Testing"]);
+    for body in [
+        "# Summary\n\n## Testing\nRan it.",
+        "## Summary\n### Testing\nRan it.",
+    ] {
+        assert_eq!(check(body, &rules, "", false), ["empty-section"], "{body}");
+    }
+    assert_eq!(
+        check(
+            "## Summary\n### Details\ntext\n## Testing\nRan it.",
+            &rules,
+            "",
+            false
+        ),
+        [""; 0]
+    );
+}
+
+#[test]
+fn what_a_reader_cannot_see_is_not_content() {
+    let rules = sections(&["Summary"]);
+    for text in [
+        "<div\n  align=\"center\"\n>\n</div>",
+        "<a\n  href=\"https://example.com\"></a>",
+        "\u{200b}",
+        "&#8203;",
+        "\u{200e}\u{feff}",
+        "- [x]",
+        "- [x] ",
+        "—",
+        "…",
+        "•",
+        "“”",
+        "![]()",
+        "<img src=\"\">",
+        "<p>&nbsp;</p>",
+    ] {
+        assert_eq!(
+            check(&format!("## Summary\n\n{text}\n"), &rules, "", false),
+            ["empty-section"],
+            "{text:?}"
+        );
+    }
+    for text in [
+        "🎉",
+        "登录",
+        "<p\n  align=\"center\">\nHello\n</p>",
+        "→ login",
+    ] {
+        assert_eq!(
+            check(&format!("## Summary\n\n{text}\n"), &rules, "", false),
+            [""; 0],
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_lists_count_and_html_code_does_not() {
+    let rules = PrBody {
+        enabled: true,
+        require_issue: true,
+        ..PrBody::default()
+    };
+    assert_eq!(check("Closes #12,#13", &rules, "", false), [""; 0]);
+    for body in ["<code>Closes #1</code>", "<pre>\nCloses #1\n</pre>"] {
+        assert_eq!(check(body, &rules, "", false), ["missing-issue"], "{body}");
+    }
+}

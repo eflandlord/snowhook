@@ -12,7 +12,7 @@ fn title(text: &str) -> Checked {
 }
 
 fn commit(text: &str) -> Checked {
-    check_commit(text, &Messages::default(), "#")
+    check_commit(text, &Messages::default(), Some("#"))
 }
 
 fn names(checked: &Checked) -> Vec<&'static str> {
@@ -223,7 +223,7 @@ fn comments_and_the_diff_below_the_scissors_are_ignored() {
     let text = "# please write a message\n\nfeat: add login\n# a comment\n\nbody #12\n# ------------------------ >8 ------------------------\ndiff --git a b\n";
     assert_eq!(names(&commit(text)), [""; 0]);
     assert_eq!(names(&commit("# only comments\n\n")), ["empty"]);
-    let checked = check_commit("; note\nfeat: x\n", &Messages::default(), ";");
+    let checked = check_commit("; note\nfeat: x\n", &Messages::default(), Some(";"));
     assert_eq!(names(&checked), [""; 0]);
 }
 
@@ -232,4 +232,108 @@ fn breaking_titles_are_recognised_even_with_other_problems() {
     assert!(title("feat!: x").breaking);
     assert!(title("feature(api)!: x").breaking);
     assert!(!title("feat: hello world!").breaking);
+}
+
+#[test]
+fn a_suggestion_always_passes_the_same_check() {
+    let strict = rules(|rules| {
+        rules.require_scope = true;
+        rules.forbid_capital = true;
+        rules.forbid_full_stop = true;
+    });
+    for (text, problems, suggestion) in [
+        (
+            "Add login.",
+            vec!["missing-type", "missing-scope", "capital", "full-stop"],
+            Some("feat(scope): add login"),
+        ),
+        ("feat(api): x. .", vec!["full-stop"], Some("feat(api): x")),
+    ] {
+        let checked = check_title(text, &strict);
+        assert_eq!(names(&checked), problems, "{text}");
+        assert_eq!(checked.suggestion.as_deref(), suggestion, "{text}");
+    }
+    let fixup = check_title("fixup! Add login.", &strict);
+    assert_eq!(fixup.suggestion.as_deref(), Some("feat(scope): add login"));
+
+    let long = title(&format!("Add {}", "x".repeat(66)));
+    assert_eq!(names(&long), ["missing-type"], "70 characters fit");
+    assert_eq!(long.suggestion, None);
+    let long = title(&format!("feature: {}", "x".repeat(70)));
+    assert_eq!(names(&long), ["unknown-type", "too-long"]);
+    assert_eq!(long.suggestion, None);
+}
+
+#[test]
+fn a_type_that_is_already_there_is_not_added_again() {
+    for text in [
+        "feat(api) add login",
+        "feat(api: add login",
+        "[feat] add login",
+        "feat - add login",
+        "🎉 feat: add login",
+        "JIRA-12 feat: add login",
+        "feat：add login",
+        "Fix",
+    ] {
+        let checked = title(text);
+        assert_eq!(names(&checked), ["missing-type"], "{text}");
+        assert_eq!(checked.suggestion, None, "{text}");
+    }
+    let spaced = title(" feat: add login");
+    assert_eq!(names(&spaced), [""; 0], "GitHub removes the space");
+    assert_eq!(
+        commit(" feat: add login").suggestion.as_deref(),
+        Some("feat: add login")
+    );
+}
+
+#[test]
+fn a_scope_list_is_not_shortened() {
+    let rules = rules(|rules| rules.scopes = vec!["api".into(), "ui".into()]);
+    let checked = check_title("feat(api,ui): x", &rules);
+    assert_eq!(names(&checked), ["unknown-scope"]);
+    assert_eq!(checked.suggestion, None);
+}
+
+#[test]
+fn a_merge_of_an_address_is_a_merge() {
+    assert_eq!(
+        names(&commit("Merge https://github.com/eflandlord/snowhook")),
+        [""; 0]
+    );
+}
+
+#[test]
+fn control_characters_are_shown_and_never_printed() {
+    let rules = rules(|rules| rules.scopes = vec!["api".into()]);
+    for text in [
+        "feat(\u{1b}[2J\u{202e}\u{9b}\r): x",
+        "\u{1b}]0;title\u{7}Add login\n::error::x",
+    ] {
+        let checked = check_title(text, &rules);
+        let mut shown: Vec<_> = checked
+            .problems
+            .iter()
+            .map(|problem| &problem.message)
+            .collect();
+        shown.extend(&checked.suggestion);
+        for text in shown {
+            assert!(
+                !text.chars().any(|c| c.is_control() || c == '\u{202e}'),
+                "{text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lines_with_a_hash_count_when_git_keeps_them() {
+    let check = |text| names(&check_commit(text, &Messages::default(), None));
+    assert_eq!(
+        check("# Add login\nfeat: x"),
+        ["missing-type", "missing-blank-line"]
+    );
+    assert_eq!(check("feat: x\n#12 is the issue"), ["missing-blank-line"]);
+    assert_eq!(check("feat: x\n\n## Summary\ntext"), [""; 0]);
 }

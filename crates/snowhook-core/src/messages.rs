@@ -11,11 +11,27 @@ pub struct Problem {
 
 impl Problem {
     pub(crate) fn new(rule: &'static str, message: impl Into<String>) -> Self {
-        Problem {
-            rule,
-            message: message.into(),
-        }
+        let message = message.into();
+        // Messages quote titles from strangers. Raw control characters could rewrite the terminal.
+        let message = message
+            .chars()
+            .flat_map(|c| {
+                let (shown, escaped) = if is_hidden_control(c) {
+                    (None, Some(c.escape_unicode()))
+                } else {
+                    (Some(c), None)
+                };
+                shown.into_iter().chain(escaped.into_iter().flatten())
+            })
+            .collect();
+        Problem { rule, message }
     }
+}
+
+/// Control characters, and those that make text read in another order than it is written.
+fn is_hidden_control(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 #[derive(Debug, Default)]
@@ -31,7 +47,7 @@ const FIXUPS: [&str; 3] = ["fixup! ", "squash! ", "amend! "];
 
 /// Checks the title of a pull request.
 pub fn check_title(title: &str, rules: &Messages) -> Checked {
-    let title = title.trim_end();
+    let title = title.trim();
     if is_revert(title) {
         return Checked::default();
     }
@@ -59,13 +75,19 @@ pub fn check_title(title: &str, rules: &Messages) -> Checked {
     check_header(title, rules)
 }
 
-/// Checks a commit message file. `comment` starts the lines that Git will remove.
-pub fn check_commit(text: &str, rules: &Messages, comment: &str) -> Checked {
-    let scissors = format!("{comment} ------------------------ >8 ------------------------");
+/// Checks a commit message file. `comment` starts the lines that Git will remove, if it will.
+pub fn check_commit(text: &str, rules: &Messages, comment: Option<&str>) -> Checked {
+    let is_comment = |line: &str| comment.is_some_and(|comment| line.starts_with(comment));
+    let is_scissors = |line: &str| {
+        let rest = comment.and_then(|comment| line.strip_prefix(comment));
+        rest.is_some_and(|rest| {
+            rest.trim_end() == " ------------------------ >8 ------------------------"
+        })
+    };
     let mut lines = text
         .lines()
-        .take_while(|line| line.trim_end() != scissors)
-        .filter(|line| !line.starts_with(comment))
+        .take_while(|line| !is_scissors(line))
+        .filter(|line| !is_comment(line))
         .map(str::trim_end)
         .skip_while(|line| line.is_empty());
     let header = lines.next().unwrap_or_default();
@@ -97,7 +119,9 @@ fn is_merge(header: &str) -> bool {
             "commits ",
             "pull request ",
         ];
-        known.iter().any(|start| rest.starts_with(start)) || rest.contains(" into ")
+        known.iter().any(|start| rest.starts_with(start))
+            || rest.contains(" into ")
+            || rest.contains("://")
     })
 }
 
@@ -126,6 +150,15 @@ const ALIASES: [(&str, &str); 14] = [
 ];
 
 fn check_header(header: &str, rules: &Messages) -> Checked {
+    let mut checked = draft(header, rules);
+    checked.suggestion = checked.suggestion.filter(|suggestion| {
+        !suggestion.contains(is_hidden_control) && draft(suggestion, rules).problems.is_empty()
+    });
+    checked
+}
+
+/// Like [`check_header`], but the suggestion may still have a problem, such as its length.
+fn draft(header: &str, rules: &Messages) -> Checked {
     if header.trim().is_empty() {
         return Checked {
             problems: vec![Problem::new("empty", "it is empty")],
@@ -142,11 +175,21 @@ fn check_header(header: &str, rules: &Messages) -> Checked {
                 example_type(rules)
             ),
         ));
+        let mut suggestion = None;
+        if let Some(guess) = guess_type(text, rules) {
+            // The rest of the rules apply to the text as well, so report everything at once.
+            let inner = draft(&guess, rules);
+            suggestion = inner
+                .suggestion
+                .or(Some(guess))
+                .map(|text| text + pr_number);
+            let others = inner.problems.into_iter();
+            problems.extend(others.filter(|problem| problem.rule != "too-long"));
+        }
         check_length(text, rules, &mut problems);
-        let suggestion = guess_type(text, rules) + pr_number;
         return Checked {
             problems,
-            suggestion: Some(suggestion),
+            suggestion,
             breaking: false,
         };
     };
@@ -177,8 +220,7 @@ fn check_header(header: &str, rules: &Messages) -> Checked {
         Some(scope)
             if !rules.scopes.is_empty() && !rules.scopes.iter().any(|known| known == scope) =>
         {
-            let known: Vec<_> = rules.scopes.iter().map(String::as_str).collect();
-            fixed_scope = closest_in_any_case(scope, &known).map(|close| Some(close.to_owned()));
+            fixed_scope = closest_scope(scope, rules).map(Some);
             problems.push(Problem::new(
                 "unknown-scope",
                 format!(
@@ -237,7 +279,7 @@ fn check_header(header: &str, rules: &Messages) -> Checked {
                 "full-stop",
                 "the description must not end with a full stop",
             ));
-            description = description.trim_end_matches('.').to_owned();
+            description = description.trim_end_matches(['.', ' ']).to_owned();
         }
     }
     check_length(text, rules, &mut problems);
@@ -345,6 +387,15 @@ fn closest_type(word: &str, rules: &Messages) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// A scope such as "api,ui" names several, and any guess would drop one.
+fn closest_scope(scope: &str, rules: &Messages) -> Option<String> {
+    let known: Vec<_> = rules.scopes.iter().map(String::as_str).collect();
+    let single = !scope.contains([',', '/', ' ']);
+    closest_in_any_case(scope, &known)
+        .filter(|_| single)
+        .map(str::to_owned)
+}
+
 fn closest_in_any_case<'a>(word: &str, known: &[&'a str]) -> Option<&'a str> {
     let same = known
         .iter()
@@ -353,9 +404,16 @@ fn closest_in_any_case<'a>(word: &str, known: &[&'a str]) -> Option<&'a str> {
     same.or_else(|| closest(&word.to_lowercase(), known))
 }
 
-/// Turns "Fixed the crash" into "fix: the crash" and "Add login" into "feat: add login".
-fn guess_type(text: &str, rules: &Messages) -> String {
+/// Turns "Fixed the crash" into "fix: the crash" and "Add login" into "feat: add login". `None`
+/// when a type is already there in some other form, such as "[feat] add login".
+fn guess_type(text: &str, rules: &Messages) -> Option<String> {
     let text = text.trim();
+    if Prefix::parse(text).is_some() {
+        return Some(text.to_owned());
+    }
+    if mentions_type(text, rules) {
+        return None;
+    }
     let mut kind = example_type(rules);
     if let Some((first, rest)) = text.split_once(' ') {
         let word = first.to_lowercase();
@@ -364,17 +422,45 @@ fn guess_type(text: &str, rules: &Messages) -> String {
         if let Some(found) = known(&word).or_else(|| alias.and_then(|(_, to)| known(to))) {
             // "fixed" says nothing that "fix: " does not already say.
             if word.starts_with(found.as_str()) {
-                return format!("{found}: {}", rest.trim_start());
+                return Some(format!("{found}: {}", rest.trim_start()));
             }
             kind = found;
         }
     }
-    let description = if starts_with_capital(text) {
+    // With the rule on, the capital is reported and corrected like in any other description.
+    let description = if starts_with_capital(text) && !rules.forbid_capital {
         lower_first(text)
     } else {
         text.to_owned()
     };
-    format!("{kind}: {description}")
+    Some(format!("{kind}: {description}"))
+}
+
+/// Whether a type stands on its own, or is followed by something like the usual colon.
+fn mentions_type(text: &str, rules: &Messages) -> bool {
+    let is_type = |word: &str| {
+        rules
+            .types
+            .iter()
+            .any(|kind| kind.eq_ignore_ascii_case(word))
+    };
+    if is_type(text) {
+        return true;
+    }
+    let mut start = 0;
+    for (at, c) in text.char_indices() {
+        if c.is_alphanumeric() {
+            continue;
+        }
+        let rest = text[at..].trim_start();
+        let separator = rest.starts_with([':', '：', '(', ')', '[', ']', '|', '/', '–', '—'])
+            || rest.starts_with("- ");
+        if separator && is_type(&text[start..at]) {
+            return true;
+        }
+        start = at + c.len_utf8();
+    }
+    false
 }
 
 /// Whether the first word starts with a capital, unless it is all capitals, such as "API".

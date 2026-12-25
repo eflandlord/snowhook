@@ -207,11 +207,16 @@ fn commit_msg(file: &Path, from_hook: bool) -> Result<bool> {
         );
         return Ok(true);
     }
-    let text = std::fs::read(file)
-        .map_err(|error| Error::new(format!("cannot read {}: {error}", file.display())))?;
-    let text = String::from_utf8_lossy(&text);
-    let comment = repo.map_or_else(|| "#".into(), |repo| repo.comment_prefix());
-    let checked = check_commit(&text, &messages.unwrap_or_default(), &comment);
+    if from_hook && repo.as_ref().is_some_and(Repo::is_merging) {
+        return Ok(true);
+    }
+    let text = read_text(file)?;
+    let comment = match &repo {
+        Some(repo) if from_hook && repo.keeps_comments() => None,
+        Some(repo) => Some(repo.comment_prefix()),
+        None => Some("#".into()),
+    };
+    let checked = check_commit(&text, &messages.unwrap_or_default(), comment.as_deref());
     if checked.problems.is_empty() {
         return Ok(true);
     }
@@ -223,6 +228,18 @@ fn commit_msg(file: &Path, from_hook: bool) -> Result<bool> {
         eprintln!("Try this instead:\n  {suggestion}");
     }
     Ok(false)
+}
+
+fn read_text(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| Error::new(format!("cannot read {}: {error}", path.display())))?;
+    Ok(decode(&bytes))
+}
+
+/// Some Windows programs start their files with a byte order mark.
+fn decode(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// The config of this repository, or of the current folder when it is not in one.

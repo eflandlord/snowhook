@@ -11,11 +11,13 @@ use snowhook_core::messages::{Problem, check_title};
 use snowhook_core::pr::{PullRequest, check_body, load_templates};
 use snowhook_core::{Error, Result};
 
+use crate::{decode, read_text};
+
 #[derive(clap::Args)]
 #[command(group = clap::ArgGroup::new("source").required(true).multiple(true))]
 pub struct Args {
     /// The title to check
-    #[arg(long, group = "source")]
+    #[arg(long, group = "source", allow_hyphen_values = true)]
     title: Option<String>,
     /// A file with the body to check, or - to read it from stdin
     #[arg(long, value_name = "FILE", group = "source")]
@@ -161,7 +163,7 @@ fn read_input(args: &Args) -> Result<Input> {
                 "GITHUB_EVENT_PATH is not set. `--github-event` only works in GitHub Actions",
             )
         })?;
-        let event = PullRequest::from_event(&read_file(&PathBuf::from(path))?)?;
+        let event = PullRequest::from_event(&read_text(&PathBuf::from(path))?)?;
         return Ok(Input {
             title: Some(event.title),
             body: Some(event.body.unwrap_or_default()),
@@ -174,9 +176,9 @@ fn read_input(args: &Args) -> Result<Input> {
             std::io::stdin()
                 .read_to_end(&mut bytes)
                 .map_err(|error| Error::new(format!("cannot read the body from stdin: {error}")))?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
+            Some(decode(&bytes))
         }
-        Some(path) => Some(read_file(path)?),
+        Some(path) => Some(read_text(path)?),
         None => None,
     };
     Ok(Input {
@@ -184,10 +186,4 @@ fn read_input(args: &Args) -> Result<Input> {
         body,
         author: None,
     })
-}
-
-fn read_file(path: &std::path::Path) -> Result<String> {
-    let bytes = std::fs::read(path)
-        .map_err(|error| Error::new(format!("cannot read {}: {error}", path.display())))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
