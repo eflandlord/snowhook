@@ -116,6 +116,19 @@ impl Script {
         }
     }
 
+    /// What it says, without the placeholders of a direct command.
+    pub(crate) fn text(&self) -> String {
+        let words = match self {
+            Script::Shell(line) => return line.clone(),
+            Script::Direct(words) => words,
+        };
+        let literals = words.iter().filter_map(|word| match word {
+            Word::Literal(text) => Some(text.as_str()),
+            _ => None,
+        });
+        literals.collect::<Vec<_>>().join(" ")
+    }
+
     /// The shell line, with files as `"$@"` and each of Git's hook arguments as a variable.
     /// A shell never reads the value of a variable as code, wherever it stands.
     pub(crate) fn shell_line(line: &str, hook_args: usize) -> String {

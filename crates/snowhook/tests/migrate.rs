@@ -50,13 +50,17 @@ fn the_default_setup_is_previewed_then_written() {
     let cargo = repo.read("Cargo.toml");
     let text = repo.snowhook(&["migrate"]).expect(0);
     assert!(text.contains("cargo test --workspace"), "{text}");
+    assert!(text.contains("Cargo.toml:5"), "{text}");
+    assert_eq!(repo.read("Cargo.toml"), cargo);
     assert!(text.contains("--write"), "{text}");
     assert!(!repo.exists("snowhook.toml"));
 
-    let text = repo.snowhook(&["migrate", "--write"]).expect(0);
+    repo.snowhook(&["migrate", "--write"]).expect(0);
     assert_eq!(commands(&repo), ["pre-push: cargo test --workspace"]);
-    assert!(text.contains("Cargo.toml:5"), "{text}");
-    assert_eq!(repo.read("Cargo.toml"), cargo);
+    assert_eq!(
+        repo.read("Cargo.toml"),
+        cargo.replace("[dev-dependencies]\ncargo-husky = \"1\"\n", "")
+    );
 }
 
 #[test]
@@ -95,6 +99,9 @@ fn a_workspace_dependency_is_found() {
         text.contains("Cargo.toml:4") && text.replace('\\', "/").contains("a/Cargo.toml:5"),
         "{text}"
     );
+    for path in ["Cargo.toml", "a/Cargo.toml"] {
+        assert!(!repo.read(path).contains("husky"), "{path}");
+    }
 }
 
 #[test]
@@ -172,6 +179,81 @@ fn a_renamed_dependency_is_found() {
     assert!(text.contains("cargo test"), "{text}");
     let text = repo.snowhook(&["migrate", "--write"]).expect(0);
     assert!(text.contains("Cargo.toml:5"), "{text}");
+    assert!(!repo.read("Cargo.toml").contains("husky"));
+}
+
+#[test]
+fn everything_else_in_the_manifest_stays_as_it_is() {
+    let head = "[package]\nname = \"x\"\nedition = \"2021\"\n";
+    for (before, after) in [
+        (
+            "\n[dependencies] # used at run time\n\n# For the tests.\n[dev-dependencies]\n# Keep sorted\ncargo-husky = { version = \"1\", features = [ \"user-hooks\" ] } # old\nlog   =   '0.4' # keep\n",
+            "\n[dependencies] # used at run time\n\n# For the tests.\n[dev-dependencies]\n# Keep sorted\nlog   =   '0.4' # keep\n",
+        ),
+        (
+            "\n[dev-dependencies]\ncargo-husky.version = \"1\"\ncargo-husky.features = [\n  \"user-hooks\",\n]\n\n[lib]\nname = \"y\"",
+            "\n[lib]\nname = \"y\"",
+        ),
+        (
+            "\n[dev-dependencies.cargo-husky]\nversion = \"1\"\n# why\nfeatures = [\"user-hooks\"]\n\n[dev-dependencies.log]\nversion = \"0.4\"\n",
+            "\n# why\n\n[dev-dependencies.log]\nversion = \"0.4\"\n",
+        ),
+        // One line ends differently from the others.
+        (
+            "\r\n[dev-dependencies]\nlog = \"0.4\"\ncargo-husky = \"1\"\n",
+            "\r\n[dev-dependencies]\nlog = \"0.4\"\n",
+        ),
+    ] {
+        for (start, line_end) in [("", "\n"), ("\u{feff}", "\n"), ("", "\r\n")] {
+            let repo = with_cargo("");
+            repo.write_script(".cargo-husky/hooks/pre-commit", "#!/bin/sh\n");
+            let text = |tail: &str| {
+                let text = format!("{start}{head}{tail}");
+                if line_end == "\n" {
+                    text
+                } else {
+                    text.replace("\r\n", "\n").replace('\n', line_end)
+                }
+            };
+            repo.write("Cargo.toml", &text(before));
+            repo.snowhook(&["migrate", "--write"]).expect(0);
+            assert_eq!(repo.read("Cargo.toml"), text(after));
+        }
+    }
+}
+
+#[test]
+fn a_list_on_one_line_is_only_named() {
+    let repo = with_cargo("");
+    let cargo = format!(
+        "dev-dependencies = {{ cargo-husky = \"1\", log = \"0.4\" }}\n{}",
+        repo.read("Cargo.toml")
+    );
+    repo.write("Cargo.toml", &cargo);
+    let text = repo.snowhook(&["migrate", "--write"]).expect(0);
+    assert!(text.contains("by hand"), "{text}");
+    assert_eq!(repo.read("Cargo.toml"), cargo);
+}
+
+#[test]
+fn a_dependency_for_one_system_is_removed() {
+    let repo = with_cargo("[target.'cfg(unix)'.dev-dependencies.cargo-husky]\nversion = \"1\"\n");
+    repo.snowhook(&["migrate", "--write"]).expect(0);
+    assert!(!repo.read("Cargo.toml").contains("husky"));
+}
+
+#[test]
+fn a_dependency_that_a_feature_needs_is_only_named() {
+    let repo = with_cargo(
+        "[dependencies]\ncargo-husky = { version = \"1\", optional = true }\n[features]\nhooks = [\"dep:cargo-husky\"]\n",
+    );
+    let cargo = repo.read("Cargo.toml");
+    let text = repo.snowhook(&["migrate", "--write"]).expect(0);
+    assert!(
+        text.contains("by hand") && text.contains("Cargo.toml:5"),
+        "{text}"
+    );
+    assert_eq!(repo.read("Cargo.toml"), cargo);
 }
 
 #[cfg(unix)]
@@ -185,4 +267,21 @@ fn a_script_that_cannot_run_is_left_out() {
     let text = repo.snowhook(&["migrate", "--write"]).expect(0);
     assert!(text.contains("pre-commit is not executable"), "{text}");
     assert_eq!(commands(&repo).len(), 1);
+}
+
+#[test]
+fn a_renamed_dependency_of_a_workspace_is_removed_everywhere() {
+    let repo = Repo::new();
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"a\"]\n[workspace.dependencies]\nhooks = { package = \"cargo-husky\", version = \"1\" }\n",
+    );
+    package(
+        &repo,
+        "a/Cargo.toml",
+        "[dev-dependencies]\nhooks.workspace = true\n",
+    );
+    repo.snowhook(&["migrate", "--write"]).expect(0);
+    assert!(!repo.read("Cargo.toml").contains("husky"));
+    assert!(!repo.read("a/Cargo.toml").contains("hooks"));
 }

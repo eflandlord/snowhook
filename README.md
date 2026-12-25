@@ -131,18 +131,36 @@ A bad title or body fails the check, and the pull request shows what to change. 
 | `snowhook commit-msg <file>` | Checks a commit message |
 | `snowhook pr --title "feat: add login"` | Checks a pull request title. `--body-file <file>` checks a body |
 | `snowhook doctor` | Finds out why hooks do not run, and says how to fix it |
-| `snowhook migrate` | Shows the config for a project that uses cargo-husky. `--write` writes it |
+| `snowhook migrate` | Shows how to move a project from Husky or cargo-husky. `--write` does it |
 
 The exit code is 0 when everything passed, 1 when a check failed, and 2 for a mistake in the command or the config.
 
 To skip the hooks once, use `SNOWHOOK=0 git commit`.
 
+## Move from Husky
+
+This works for Husky 5 to 9.
+
+1. Run `snowhook migrate`, and read what it would change.
+2. Run `snowhook migrate --write`. It writes `snowhook.toml`, takes Husky out of `package.json`, and makes your `prepare` script run `snowhook install`.
+3. Run the command that it prints, such as `npm install -D snowhook`, and then `npx snowhook install`.
+
+Your scripts in `.husky` stay where they are, and the new config calls them. In scripts from Husky 5 to 8, `migrate` removes the line that loads `husky.sh`, because only Husky creates that file.
+
+Husky changes the Git setting `core.hooksPath` in every clone. `snowhook install` removes it once `package.json` no longer lists Husky, so your teammates only have to install the dependencies again.
+
+Some things work differently:
+
+- To skip the hooks, use `SNOWHOOK=0` in place of `HUSKY=0`.
+- Snowhook does not run `~/.config/husky/init.sh` or `~/.huskyrc`.
+- A script cannot ask questions in the terminal, so `exec < /dev/tty` fails.
+- A `pre-commit` hook that stages files needs `stages_files = true`. `migrate` adds it when a script uses a tool such as `lint-staged`, or `git add`.
+
 ## Move from cargo-husky
 
-1. Run `snowhook migrate`, and read the config it shows.
-2. Run `snowhook migrate --write`. Snowhook asks Cargo which packages use cargo-husky, so `cargo` must be installed.
-3. Remove `cargo-husky` from the lines in `Cargo.toml` that Snowhook names. Otherwise it installs its own hooks again.
-4. Run `snowhook install --force`. It backs up the hooks from cargo-husky.
+1. Run `snowhook migrate`, and read what it would change. Snowhook asks Cargo which packages use cargo-husky, so `cargo` must be installed.
+2. Run `snowhook migrate --write`. It writes `snowhook.toml` and removes `cargo-husky` from `Cargo.toml`.
+3. Run `snowhook install --force`. It backs up the hooks from cargo-husky.
 
 Scripts in `.cargo-husky/hooks` stay where they are, and the new config calls them.
 

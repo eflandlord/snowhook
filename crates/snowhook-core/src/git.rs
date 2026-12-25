@@ -105,6 +105,31 @@ impl Repo {
         })
     }
 
+    /// Every value of `core.hooksPath` with its scope. The last one counts.
+    pub fn hooks_path_settings(&self) -> Vec<(String, String)> {
+        let args = [
+            "config",
+            "--show-scope",
+            "--type=path",
+            "--get-all",
+            "core.hooksPath",
+        ];
+        // Fails when it is not set.
+        let output = self.git(args).unwrap_or_default();
+        String::from_utf8_lossy(&output)
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(scope, value)| (scope.to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    /// Removes `core.hooksPath` from a scope of this repository, `local` or `worktree`.
+    pub fn unset_hooks_path(&self, scope: &str) -> Result<()> {
+        let scope = format!("--{scope}");
+        self.git(["config", &scope, "--unset-all", "core.hooksPath"])
+            .map(drop)
+    }
+
     fn rev_parse_path(&self, args: &[&str]) -> Result<PathBuf> {
         let output = self.git(["rev-parse"].iter().chain(args))?;
         Ok(self.root.join(path_from_bytes(trim_newline(&output))))

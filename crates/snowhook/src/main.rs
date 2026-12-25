@@ -70,9 +70,9 @@ enum Command {
     Pr(pr::Args),
     /// Find out why hooks do not run, and how to fix it
     Doctor,
-    /// Move a cargo-husky setup to Snowhook. Only shows the result unless --write is given
+    /// Move a Husky or cargo-husky setup to Snowhook. Only shows the result unless --write is given
     Migrate {
-        /// Write snowhook.toml
+        /// Write snowhook.toml, and take the old tool out of package.json or Cargo.toml
         #[arg(long)]
         write: bool,
     },
@@ -165,6 +165,24 @@ fn install(force: bool) -> Result<bool> {
         )));
     }
     let actions = plan.apply(|hook| replace.contains(&hook))?;
+    if let Some(old) = plan.old_husky() {
+        println!(
+            "Git looked for hooks in {}, which Husky set. The setting, core.hooksPath, was removed.",
+            old.hooks_dir.display()
+        );
+        if !old.forgotten.is_empty() {
+            println!(
+                "    snowhook.toml does not call these scripts from Husky: {}",
+                old.forgotten.join(", ")
+            );
+        }
+        for worktree in &old.worktrees {
+            println!(
+                "    The worktree {} still uses Husky, and its hooks do not run any more. Move it to Snowhook too.",
+                worktree.display()
+            );
+        }
+    }
     if actions.is_empty() {
         println!("snowhook.toml has no hooks, so there is nothing to install.");
     }

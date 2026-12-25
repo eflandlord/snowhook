@@ -38,9 +38,9 @@ pub fn diagnose(repo: &Repo, dir: &Path, version: &str) -> Result<Vec<Finding>> 
             Some("Remove it from your environment to run hooks again."),
         );
     }
-    if migrate::uses_cargo_husky(repo).unwrap_or(false) {
+    for tool in migrate::old_tools(repo).unwrap_or_default() {
         doctor.note(
-            "this project still depends on cargo-husky, which installs hooks of its own",
+            format!("this project still depends on {tool}, which installs hooks of its own"),
             Some("Run `snowhook migrate` to see how to move its hooks to Snowhook."),
         );
     }
@@ -102,6 +102,14 @@ impl Doctor {
     }
 
     fn check_hooks(&mut self, plan: &Plan) -> Result<()> {
+        if let Some(old) = plan.old_husky() {
+            let message = format!(
+                "Git still looks for hooks in {}, which Husky set, so Snowhook does not run",
+                old.hooks_dir.display()
+            );
+            self.problem(message, "Run `snowhook install` to remove that setting.");
+            return Ok(());
+        }
         let flaws = plan.flaws()?;
         if flaws.is_empty() {
             self.good(format!(
