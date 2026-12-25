@@ -1,0 +1,235 @@
+use snowhook_core::config::Messages;
+use snowhook_core::messages::{Checked, check_commit, check_title};
+
+fn rules(change: impl FnOnce(&mut Messages)) -> Messages {
+    let mut rules = Messages::default();
+    change(&mut rules);
+    rules
+}
+
+fn title(text: &str) -> Checked {
+    check_title(text, &Messages::default())
+}
+
+fn commit(text: &str) -> Checked {
+    check_commit(text, &Messages::default(), "#")
+}
+
+fn names(checked: &Checked) -> Vec<&'static str> {
+    checked
+        .problems
+        .iter()
+        .map(|problem| problem.rule)
+        .collect()
+}
+
+#[test]
+fn accepts_conventional_commits() {
+    for text in [
+        "feat: add login",
+        "fix(api): handle empty reply",
+        "feat!: drop Node 18",
+        "refactor(core)!: rename Config",
+        "docs: explain `snowhook run`: part two",
+        "feat: ajouter l'écran d'accueil",
+        "chore(deps-dev): bump x from 1 to 2",
+        "feat: Add login.",
+    ] {
+        assert_eq!(names(&title(text)), [""; 0], "{text}");
+        assert_eq!(names(&commit(text)), [""; 0], "{text}");
+    }
+}
+
+#[test]
+fn names_each_format_problem_and_shows_a_correction() {
+    for (text, rule, suggestion) in [
+        ("", "empty", None),
+        ("   ", "empty", None),
+        ("Add login", "missing-type", Some("feat: add login")),
+        (
+            "Fix the crash on start",
+            "missing-type",
+            Some("fix: the crash on start"),
+        ),
+        ("Fixed the crash", "missing-type", Some("fix: the crash")),
+        (
+            "Bug in the login",
+            "missing-type",
+            Some("fix: bug in the login"),
+        ),
+        (
+            "Document the API",
+            "missing-type",
+            Some("feat: document the API"),
+        ),
+        ("API docs", "missing-type", Some("feat: API docs")),
+        (
+            "feature: add login",
+            "unknown-type",
+            Some("feat: add login"),
+        ),
+        (
+            "bugfix(api): stop crash",
+            "unknown-type",
+            Some("fix(api): stop crash"),
+        ),
+        ("Feat: add login", "unknown-type", Some("feat: add login")),
+        (
+            "FIX(api): stop crash",
+            "unknown-type",
+            Some("fix(api): stop crash"),
+        ),
+        ("fxi: stop crash", "unknown-type", Some("fix: stop crash")),
+        ("zebra: stop crash", "unknown-type", None),
+        ("feat:add login", "missing-space", Some("feat: add login")),
+        (
+            "feat : add login",
+            "misplaced-space",
+            Some("feat: add login"),
+        ),
+        (
+            "feat (ui): add login",
+            "misplaced-space",
+            Some("feat(ui): add login"),
+        ),
+        ("feat():  add login", "empty-scope", Some("feat: add login")),
+        ("feat: ", "empty-description", None),
+        ("feat(ui):", "empty-description", None),
+    ] {
+        let checked = title(text);
+        assert_eq!(names(&checked), [rule], "{text}");
+        assert_eq!(checked.suggestion.as_deref(), suggestion, "{text}");
+    }
+}
+
+#[test]
+fn every_problem_is_reported_at_once() {
+    let rules = rules(|rules| {
+        rules.require_scope = true;
+        rules.forbid_capital = true;
+        rules.forbid_full_stop = true;
+    });
+    let checked = check_title("feature: Add login.", &rules);
+    assert_eq!(
+        names(&checked),
+        ["unknown-type", "missing-scope", "capital", "full-stop"]
+    );
+    assert_eq!(
+        checked.suggestion.as_deref(),
+        Some("feat(scope): add login")
+    );
+}
+
+#[test]
+fn scopes_are_limited_only_when_listed() {
+    let rules = rules(|rules| rules.scopes = vec!["api".into(), "ui".into()]);
+    assert_eq!(names(&check_title("feat(api): x", &rules)), [""; 0]);
+    assert_eq!(names(&check_title("feat: x", &rules)), [""; 0]);
+    assert_eq!(
+        names(&check_title("feat(API): x", &rules)),
+        ["unknown-scope"]
+    );
+    let checked = check_title("feat(apii): x", &rules);
+    assert_eq!(names(&checked), ["unknown-scope"]);
+    assert!(checked.problems[0].message.contains("api, ui"));
+    assert_eq!(checked.suggestion.as_deref(), Some("feat(api): x"));
+}
+
+#[test]
+fn length_counts_characters_and_ignores_a_pr_number() {
+    let exact = format!("feat: {}", "é".repeat(66));
+    assert_eq!(names(&title(&exact)), [""; 0]);
+    assert_eq!(names(&title(&format!("{exact} (#12345)"))), [""; 0]);
+    let checked = title(&format!("{exact}é"));
+    assert_eq!(names(&checked), ["too-long"]);
+    assert!(
+        checked.problems[0].message.contains("73"),
+        "{:?}",
+        checked.problems
+    );
+    assert_eq!(names(&title(&format!("{exact} (#x)"))), ["too-long"]);
+}
+
+#[test]
+fn optional_style_rules_are_off_by_default_and_spare_acronyms() {
+    let rules = rules(|rules| {
+        rules.forbid_capital = true;
+        rules.forbid_full_stop = true;
+    });
+    for (text, expected) in [
+        ("feat: add login", vec![]),
+        ("feat: API key login", vec![]),
+        ("feat: README, again", vec![]),
+        ("feat: Add login", vec!["capital"]),
+        ("feat: GitHub login", vec!["capital"]),
+        ("feat: A login", vec!["capital"]),
+        ("feat: add login.", vec!["full-stop"]),
+        ("feat: add login. (#12)", vec!["full-stop"]),
+    ] {
+        assert_eq!(names(&check_title(text, &rules)), expected, "{text}");
+    }
+    assert_eq!(
+        check_title("feat: add login. (#12)", &rules)
+            .suggestion
+            .as_deref(),
+        Some("feat: add login (#12)")
+    );
+}
+
+#[test]
+fn git_generated_commits_are_allowed_locally() {
+    for text in [
+        "Merge branch 'topic'",
+        "Merge branches 'a' and 'b'",
+        "Merge pull request #12 from me/topic",
+        "Merge remote-tracking branch 'origin/main' into topic",
+        "Merge tag 'v1'",
+        "Merge 1a2b3c4 into 5d6e7f8",
+        "Revert \"feat: add login\"",
+        "Reapply \"feat: add login\"",
+        "fixup! feat: add login",
+        "squash! whatever",
+        "amend! feat: add login",
+    ] {
+        assert_eq!(names(&commit(text)), [""; 0], "{text}");
+    }
+    assert_eq!(names(&commit("Merge the login code")), ["missing-type"]);
+    assert_eq!(names(&commit("Reverting things")), ["missing-type"]);
+}
+
+#[test]
+fn pr_titles_allow_reverts_but_not_fixups() {
+    assert_eq!(names(&title("Revert \"feat: add login\"")), [""; 0]);
+    for (text, suggestion) in [
+        ("fixup! feat: add login", "feat: add login"),
+        ("squash! fixup! feat: add login", "feat: add login"),
+        ("amend! feat: add login", "feat: add login"),
+    ] {
+        let checked = title(text);
+        assert_eq!(names(&checked), ["fixup-title"], "{text}");
+        assert_eq!(checked.suggestion.as_deref(), Some(suggestion));
+    }
+}
+
+#[test]
+fn the_body_needs_a_blank_line_before_it() {
+    assert_eq!(names(&commit("feat: x\n\nbody\nmore")), [""; 0]);
+    assert_eq!(names(&commit("feat: x\nbody")), ["missing-blank-line"]);
+    assert_eq!(names(&commit("feat: x\r\n\r\nbody")), [""; 0]);
+}
+
+#[test]
+fn comments_and_the_diff_below_the_scissors_are_ignored() {
+    let text = "# please write a message\n\nfeat: add login\n# a comment\n\nbody #12\n# ------------------------ >8 ------------------------\ndiff --git a b\n";
+    assert_eq!(names(&commit(text)), [""; 0]);
+    assert_eq!(names(&commit("# only comments\n\n")), ["empty"]);
+    let checked = check_commit("; note\nfeat: x\n", &Messages::default(), ";");
+    assert_eq!(names(&checked), [""; 0]);
+}
+
+#[test]
+fn breaking_titles_are_recognised_even_with_other_problems() {
+    assert!(title("feat!: x").breaking);
+    assert!(title("feature(api)!: x").breaking);
+    assert!(!title("feat: hello world!").breaking);
+}

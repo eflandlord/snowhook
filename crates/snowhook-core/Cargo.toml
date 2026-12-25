@@ -13,7 +13,9 @@ workspace = true
 
 [dependencies]
 globset = "0.4.22"
+pulldown-cmark = { version = "0.13.6", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 shlex = "2.0.1"
 strsim = "0.11.1"
 tempfile = "3.27.0"

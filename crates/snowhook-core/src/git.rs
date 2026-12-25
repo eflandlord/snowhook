@@ -167,6 +167,18 @@ impl Repo {
         }
     }
 
+    /// What starts the comment lines that Git removes from commit messages.
+    pub fn comment_prefix(&self) -> String {
+        let configured = ["core.commentString", "core.commentChar"]
+            .iter()
+            .find_map(|key| {
+                let value = git(&self.root, ["config", "--get", key]).ok()?;
+                let value = String::from_utf8_lossy(trim_newline(&value)).into_owned();
+                (!value.is_empty() && value != "auto").then_some(value)
+            });
+        configured.unwrap_or_else(|| "#".into())
+    }
+
     fn pushed_files(&self, remote: Option<&OsString>, stdin: Option<&[u8]>) -> Result<Vec<Change>> {
         let Some(stdin) = stdin else {
             // Run by a person: look at every commit that no remote has.
