@@ -4,8 +4,11 @@ A fast Git hooks manager that also checks commit messages, pull request titles a
 
 ```bash
 uv add --dev snowhook
+uv run snowhook init
 uv run snowhook install
 ```
+
+`init` writes a `snowhook.toml` with the tools your project already uses.
 
 Python packages cannot run a step after they are installed, so each person who clones the repository runs `uv run snowhook install` once.
 

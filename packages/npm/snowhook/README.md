@@ -4,10 +4,14 @@ A fast Git hooks manager that also checks commit messages, pull request titles a
 
 ```bash
 npm install -D snowhook
+npx snowhook init
 npm pkg set scripts.prepare="snowhook install"
+npm run prepare
 ```
 
-Write a `snowhook.toml` in the root of the repository:
+From then on, `npm install` sets up the hooks for everyone who clones the repository.
+
+`init` writes a `snowhook.toml` with the tools your project already uses. It can look like this:
 
 ```toml
 #:schema ./node_modules/snowhook/schema.json
@@ -19,8 +23,6 @@ name = "eslint"
 run = "npx eslint {staged_files}"
 glob = "**/*.{js,ts,tsx}"
 ```
-
-Then run `npm run prepare`. From then on, `npm install` sets up the hooks for everyone who clones the repository.
 
 The first line gives editors with a TOML extension completion and checks. For scripts that write the config, the package has the TypeScript type `Config`:
 
