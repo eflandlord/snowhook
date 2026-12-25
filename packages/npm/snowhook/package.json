@@ -1,0 +1,39 @@
+{
+  "name": "snowhook",
+  "version": "0.0.0",
+  "description": "A fast Git hooks manager that also checks commit messages and pull requests",
+  "keywords": [
+    "git",
+    "hooks",
+    "git-hooks",
+    "pre-commit",
+    "conventional-commits",
+    "commitlint"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eflandlord/snowhook.git",
+    "directory": "packages/npm/snowhook"
+  },
+  "homepage": "https://github.com/eflandlord/snowhook#readme",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "snowhook": "bin/snowhook.js"
+  },
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts"
+    },
+    "./schema.json": "./schema.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "index.d.ts",
+    "schema.json"
+  ]
+}

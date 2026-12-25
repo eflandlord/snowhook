@@ -1,0 +1,25 @@
+{
+  "name": "snowhook-npm",
+  "description": "Builds and tests the snowhook npm packages. This package itself is never published",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "types": "json2ts -i snowhook/schema.json -o snowhook/index.d.ts",
+    "test": "node --test test/install.test.js test/schema.test.js",
+    "check": "tsc -p . && prettier --check ."
+  },
+  "prettier": {
+    "printWidth": 100
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "ajv": "^8.20.0",
+    "json-schema-to-typescript": "^16.0.0",
+    "prettier": "^3.10.3",
+    "smol-toml": "^1.9.1",
+    "typescript": "^7.1.2"
+  }
+}

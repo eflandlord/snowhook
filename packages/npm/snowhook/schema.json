@@ -1,0 +1,250 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Config",
+  "description": "The settings in snowhook.toml",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "hooks": {
+      "description": "The commands to run for each Git hook",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "applypatch-msg": {
+          "$ref": "#/definitions/hook"
+        },
+        "pre-applypatch": {
+          "$ref": "#/definitions/hook"
+        },
+        "post-applypatch": {
+          "$ref": "#/definitions/hook"
+        },
+        "pre-commit": {
+          "$ref": "#/definitions/hook"
+        },
+        "pre-merge-commit": {
+          "$ref": "#/definitions/hook"
+        },
+        "prepare-commit-msg": {
+          "$ref": "#/definitions/hook"
+        },
+        "commit-msg": {
+          "$ref": "#/definitions/hook"
+        },
+        "post-commit": {
+          "$ref": "#/definitions/hook"
+        },
+        "pre-rebase": {
+          "$ref": "#/definitions/hook"
+        },
+        "post-checkout": {
+          "$ref": "#/definitions/hook"
+        },
+        "post-merge": {
+          "$ref": "#/definitions/hook"
+        },
+        "pre-push": {
+          "$ref": "#/definitions/hook"
+        },
+        "pre-auto-gc": {
+          "$ref": "#/definitions/hook"
+        },
+        "post-rewrite": {
+          "$ref": "#/definitions/hook"
+        },
+        "sendemail-validate": {
+          "$ref": "#/definitions/hook"
+        }
+      }
+    },
+    "messages": {
+      "description": "Rules for commit messages and pull request titles. When this is set, `snowhook install` adds a commit-msg hook",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "types": {
+          "description": "The types that are allowed",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "feat",
+            "fix",
+            "docs",
+            "refactor",
+            "perf",
+            "test",
+            "build",
+            "ci",
+            "chore",
+            "revert"
+          ]
+        },
+        "scopes": {
+          "description": "The scopes that are allowed. Empty means any scope",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "require_scope": {
+          "description": "Whether each message needs a scope",
+          "type": "boolean",
+          "default": false
+        },
+        "max_length": {
+          "description": "The most characters in the first line",
+          "type": "integer",
+          "minimum": 0,
+          "default": 72
+        },
+        "forbid_capital": {
+          "description": "Whether to reject a description that starts with a capital letter. Words in all capitals, such as API, are fine",
+          "type": "boolean",
+          "default": false
+        },
+        "forbid_full_stop": {
+          "description": "Whether to reject a description that ends with a full stop",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "pr": {
+      "description": "Rules for pull requests",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "description": "Rules for the body of a pull request",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "description": "Whether to check the body",
+              "type": "boolean",
+              "default": false
+            },
+            "required_sections": {
+              "description": "Headings that must be there, with some text below them",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "require_issue": {
+              "description": "Whether the body must close an issue, such as with `Closes #123`",
+              "type": "boolean",
+              "default": false
+            },
+            "require_checked": {
+              "description": "Labels of checkboxes that must be ticked",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "require_breaking_details": {
+              "description": "Whether the body must explain a breaking change when the title contains `!`",
+              "type": "boolean",
+              "default": false
+            },
+            "ignore_authors": {
+              "description": "Accounts whose bodies are not checked, such as `dependabot[bot]`. Their titles still are",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            }
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "hook": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "parallel": {
+          "description": "Whether to run the commands at the same time. Otherwise they run in order and stop at the first failure",
+          "type": "boolean",
+          "default": false
+        },
+        "commands": {
+          "description": "The commands to run",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/command"
+          }
+        }
+      }
+    },
+    "command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "run"],
+      "properties": {
+        "name": {
+          "description": "The name shown in the summary",
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "run": {
+          "description": "The program and its arguments. `{staged_files}` becomes the files this hook is about, and `{hook_args}` the arguments Git gives the hook",
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "glob": {
+          "description": "Run only when one of these files changed",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "exclude": {
+          "description": "Files to leave out",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "cwd": {
+          "description": "The folder to run in, relative to the repository. Globs and file names are then relative to it too",
+          "type": "string"
+        },
+        "env": {
+          "description": "Extra environment variables",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "shell": {
+          "description": "Whether to run the line with `sh`, for pipes and variables",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    }
+  }
+}
