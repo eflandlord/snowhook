@@ -1,0 +1,24 @@
+[package]
+name = "snowhook-core"
+description = "Config, Git, hook and message logic behind the snowhook CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+globset = "0.4.22"
+serde = { version = "1.0.230", features = ["derive"] }
+shlex = "2.0.1"
+strsim = "0.11.1"
+tempfile = "3.27.0"
+toml = "1.2.3"
+which = "8.0.7"
+
+[target."cfg(unix)".dependencies]
+nix = { version = "0.32.0", features = ["signal"] }

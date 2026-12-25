@@ -1,0 +1,313 @@
+//! Everything Snowhook asks Git. It only reads: nothing here stages, stashes or resets.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use crate::config::HookName;
+use crate::error::{Error, Result};
+
+#[derive(Debug, Clone)]
+pub struct Repo {
+    /// The top folder of this working copy.
+    pub root: PathBuf,
+}
+
+/// A file touched by a change. `path` is relative to the repository root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub path: PathBuf,
+    pub deleted: bool,
+}
+
+/// The unstaged edits in the working copy at one moment.
+pub struct Unstaged(BTreeMap<PathBuf, Option<u64>>);
+
+impl Repo {
+    /// Finds the repository around `dir`. `None` when there is none, or Git is not installed.
+    pub fn discover(dir: &Path) -> Result<Option<Self>> {
+        let output = match git_command(dir)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::new(format!("cannot run git: {error}"))),
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("not a git repository") {
+                return Ok(None);
+            }
+            return Err(Error::new(format!("git failed: {}", stderr.trim())));
+        }
+        Ok(Some(Repo {
+            root: path_from_bytes(trim_newline(&output.stdout)),
+        }))
+    }
+
+    /// Where Git looks for hooks. It may not exist yet.
+    pub fn hooks_dir(&self) -> Result<PathBuf> {
+        // Asked from the root, because Git gives a relative core.hooksPath as it was written.
+        self.rev_parse_path(&["--git-path", "hooks"])
+    }
+
+    /// The Git folder shared by all worktrees of this repository.
+    pub fn common_dir(&self) -> Result<PathBuf> {
+        self.rev_parse_path(&["--git-common-dir"])
+    }
+
+    fn rev_parse_path(&self, args: &[&str]) -> Result<PathBuf> {
+        let output = git(&self.root, ["rev-parse"].iter().chain(args))?;
+        Ok(self.root.join(path_from_bytes(trim_newline(&output))))
+    }
+
+    /// Every tracked file, without submodules.
+    pub fn tracked_files(&self) -> Result<Vec<Change>> {
+        let output = git(&self.root, ["ls-files", "--stage", "-z"])?;
+        let mut files: Vec<Change> = output
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty() && !entry.starts_with(SUBMODULE))
+            .filter_map(|entry| {
+                entry
+                    .iter()
+                    .position(|byte| *byte == b'\t')
+                    .map(|tab| &entry[tab + 1..])
+            })
+            .map(|path| Change {
+                path: path_from_bytes(path),
+                deleted: false,
+            })
+            .collect();
+        files.dedup();
+        Ok(files)
+    }
+
+    pub fn staged_files(&self) -> Result<Vec<Change>> {
+        self.changes(["diff", "--cached"], [])
+    }
+
+    pub fn unstaged(&self) -> Result<Unstaged> {
+        let changes = self.changes(["diff"], [])?;
+        Ok(Unstaged(
+            changes
+                .into_iter()
+                .map(|change| {
+                    let hash = hash_file(&self.root.join(&change.path));
+                    (change.path, hash)
+                })
+                .collect(),
+        ))
+    }
+
+    /// The files a hook is about. `args` and `stdin` are what Git gave the hook.
+    pub fn hook_files(
+        &self,
+        hook: HookName,
+        args: &[OsString],
+        stdin: Option<&[u8]>,
+    ) -> Result<Vec<Change>> {
+        use HookName::*;
+        match hook {
+            PreCommit | PreMergeCommit | PrepareCommitMsg | CommitMsg | PreApplypatch => {
+                self.staged_files()
+            }
+            PostCommit if self.exists("HEAD^") => self.between("HEAD^".as_ref(), "HEAD".as_ref()),
+            PostCommit => self.between(&self.empty_tree()?, "HEAD".as_ref()),
+            PostMerge if self.exists("ORIG_HEAD") => {
+                self.between("ORIG_HEAD".as_ref(), "HEAD".as_ref())
+            }
+            PostCheckout if args.len() >= 2 => {
+                // After a clone or in a new worktree, Git gives zeros as the old commit.
+                if is_zeros(args[0].as_encoded_bytes()) {
+                    self.between(&self.empty_tree()?, &args[1])
+                } else {
+                    self.between(&args[0], &args[1])
+                }
+            }
+            PrePush => self.pushed_files(args.first(), stdin),
+            _ => self.tracked_files(),
+        }
+    }
+
+    fn pushed_files(&self, remote: Option<&OsString>, stdin: Option<&[u8]>) -> Result<Vec<Change>> {
+        let Some(stdin) = stdin else {
+            // Run by a person: look at every commit that no remote has.
+            return if self.exists("HEAD") {
+                self.unpushed("HEAD", None, OsString::from("--remotes"))
+            } else {
+                Ok(Vec::new())
+            };
+        };
+        let mut remotes = OsString::from("--remotes=");
+        remotes.push(remote.map_or(OsStr::new("*"), |name| name.as_os_str()));
+        let mut files = BTreeMap::new();
+        for line in String::from_utf8_lossy(stdin).lines() {
+            let fields: Vec<_> = line.split(' ').collect();
+            let [_, local, _, remote] = fields[..] else {
+                continue;
+            };
+            if is_zeros(local.as_bytes()) {
+                continue;
+            }
+            // The remote's commit may be one that was never fetched.
+            let known = (!is_zeros(remote.as_bytes()) && self.exists(remote)).then_some(remote);
+            for change in self.unpushed(local, known, remotes.clone())? {
+                files.entry(change.path).or_insert(change.deleted);
+            }
+        }
+        Ok(files
+            .into_iter()
+            .map(|(path, deleted)| Change { path, deleted })
+            .collect())
+    }
+
+    fn unpushed(&self, tip: &str, known: Option<&str>, remotes: OsString) -> Result<Vec<Change>> {
+        let mut revisions = vec![OsString::from(tip), "--not".into(), remotes];
+        revisions.extend(known.map(OsString::from));
+        // Commits come newest first, so the first mention of a file is how it ended up.
+        let mut files = BTreeMap::new();
+        for change in self.changes(["log", "--format="], revisions)? {
+            files.entry(change.path).or_insert(change.deleted);
+        }
+        Ok(files
+            .into_iter()
+            .map(|(path, deleted)| Change { path, deleted })
+            .collect())
+    }
+
+    fn between(&self, old: &OsStr, new: &OsStr) -> Result<Vec<Change>> {
+        self.changes(["diff"], [old.to_owned(), new.to_owned()])
+    }
+
+    /// The ID of a tree with no files. It depends on the repository's hash format.
+    fn empty_tree(&self) -> Result<OsString> {
+        let id = git(&self.root, ["hash-object", "-t", "tree", "--stdin"])?;
+        Ok(path_from_bytes(trim_newline(&id)).into_os_string())
+    }
+
+    fn exists(&self, revision: &str) -> bool {
+        let commit = format!("{revision}^{{commit}}");
+        git(&self.root, ["rev-parse", "--quiet", "--verify", &commit]).is_ok()
+    }
+
+    fn changes<const N: usize>(
+        &self,
+        command: [&str; N],
+        revisions: impl IntoIterator<Item = OsString>,
+    ) -> Result<Vec<Change>> {
+        let mut args: Vec<OsString> = command.map(OsString::from).to_vec();
+        args.extend(["--raw", "-z", "--no-renames", "--no-ext-diff"].map(OsString::from));
+        args.extend(revisions);
+        args.push("--".into());
+        Ok(parse_raw(&git(&self.root, args)?))
+    }
+}
+
+impl Unstaged {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.0.contains_key(path)
+    }
+
+    /// Tracked files whose content differs between the two moments.
+    pub fn changed_since(&self, earlier: &Unstaged) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = self.0.keys().chain(earlier.0.keys()).collect();
+        paths.sort();
+        paths.dedup();
+        paths
+            .into_iter()
+            .filter(|path| self.0.get(*path) != earlier.0.get(*path))
+            .cloned()
+            .collect()
+    }
+}
+
+/// The mode Git gives a submodule.
+const SUBMODULE: &[u8] = b"160000";
+
+/// Reads `:<old mode> <new mode> <old id> <new id> <status>` NUL `<path>` NUL, repeated.
+fn parse_raw(output: &[u8]) -> Vec<Change> {
+    let mut changes = Vec::new();
+    let mut parts = output.split(|byte| *byte == 0);
+    while let Some(part) = parts.next() {
+        let Some(header) = part.trim_ascii_start().strip_prefix(b":") else {
+            continue;
+        };
+        let Some(path) = parts.next() else { break };
+        let fields: Vec<_> = header.split(|byte| *byte == b' ').collect();
+        if fields.iter().take(2).any(|mode| *mode == SUBMODULE) {
+            continue;
+        }
+        changes.push(Change {
+            path: path_from_bytes(path),
+            deleted: fields.last().is_some_and(|status| status.starts_with(b"D")),
+        });
+    }
+    changes
+}
+
+fn hash_file(path: &Path) -> Option<u64> {
+    let content = std::fs::read(path).ok()?;
+    let mut hasher = DefaultHasher::new();
+    content.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+fn is_zeros(id: &[u8]) -> bool {
+    !id.is_empty() && id.iter().all(|byte| *byte == b'0')
+}
+
+fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(dir)
+        // Without this, reading the status could rewrite the index while Git is using it.
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("LC_ALL", "C");
+    command
+}
+
+fn git(dir: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Vec<u8>> {
+    let mut command = git_command(dir);
+    command.args(args);
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = command
+        .output()
+        .map_err(|error| Error::new(format!("cannot run git: {error}")))?;
+    if status.success() {
+        Ok(stdout)
+    } else {
+        let args: Vec<_> = command.get_args().map(OsStr::to_string_lossy).collect();
+        Err(Error::new(format!(
+            "`git {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&stderr).trim()
+        )))
+    }
+}
+
+fn trim_newline(bytes: &[u8]) -> &[u8] {
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    bytes.strip_suffix(b"\r").unwrap_or(bytes)
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
