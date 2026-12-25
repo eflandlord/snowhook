@@ -9,6 +9,8 @@ use tempfile::TempDir;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_snowhook");
 
+pub const OWN_HOOK: &str = "#!/bin/sh\n# my own hook\necho mine\n";
+
 pub struct Repo {
     /// Holds every folder of the test, so sibling folders are deleted with it.
     pub home: TempDir,
@@ -158,4 +160,9 @@ pub fn shell(hook: &str, name: &str, run: &str, extra: &str) -> String {
     format!(
         "[[hooks.{hook}.commands]]\nname = \"{name}\"\nshell = true\nrun = '''{run}'''\n{extra}\n"
     )
+}
+
+/// A config whose only hook always passes.
+pub fn passing() -> String {
+    shell("pre-commit", "always-passes", "true", "")
 }

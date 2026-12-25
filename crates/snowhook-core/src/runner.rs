@@ -292,17 +292,11 @@ impl Run<'_> {
     }
 
     fn program(&self, command: &Command) -> std::result::Result<Program, String> {
-        let dir = self.repo.root.join(command.cwd.as_deref().unwrap_or(""));
-        let path = command
-            .env
-            .get("PATH")
-            .map(OsString::from)
-            .or_else(|| std::env::var_os("PATH"));
+        let (path, dir) = search_path(self.repo, command);
         match &command.run {
             Script::Shell(line) => {
                 let line = Script::shell_line(line, self.args.len());
-                let shell = find_shell(path.as_deref(), &dir)
-                    .ok_or("`sh` was not found. On Windows it comes with Git for Windows")?;
+                let shell = require_shell(path.as_deref(), &dir)?;
                 // The second "sh" becomes $0, so the files start at $1.
                 let fixed = ["-c".into(), OsString::from(line), "sh".into()];
                 let mut arguments: Vec<_> = fixed.into_iter().map(Argument::Fixed).collect();
@@ -330,12 +324,7 @@ impl Run<'_> {
                 let Argument::Fixed(name) = arguments.remove(0) else {
                     return Err("`run` must start with a program, not {staged_files}".into());
                 };
-                let path = which::which_in(&name, path, dir).map_err(|_| {
-                    format!(
-                        "`{}` was not found. Is it installed and on your PATH?",
-                        name.to_string_lossy()
-                    )
-                })?;
+                let path = find_program(&name, path, &dir)?;
                 Ok(Program {
                     path,
                     is_shell: false,
@@ -345,7 +334,8 @@ impl Run<'_> {
         }
     }
 
-    /// Runs one process to its end.     ///
+    /// Runs one process to its end.
+    ///
     /// Output and stdin go through temporary files rather than pipes. A background process that
     /// outlives the command would keep a pipe open and hang the hook.
     fn run_process(&self, mut process: Process, output: &mut Vec<u8>) -> io::Result<End> {
@@ -575,6 +565,46 @@ fn batches(files: &[OsString], limit: usize) -> Vec<&[OsString]> {
     }
     batches.push(&files[start..]);
     batches
+}
+
+/// The PATH a command gets, and the folder it runs in.
+fn search_path(repo: &Repo, command: &Command) -> (Option<OsString>, PathBuf) {
+    let own = command.env.get("PATH").map(OsString::from);
+    let dir = repo.root.join(command.cwd.as_deref().unwrap_or(""));
+    (own.or_else(|| std::env::var_os("PATH")), dir)
+}
+
+fn find_program(
+    name: &OsStr,
+    path: Option<OsString>,
+    dir: &Path,
+) -> std::result::Result<PathBuf, String> {
+    which::which_in(name, path, dir).map_err(|_| {
+        format!(
+            "`{}` was not found. Is it installed and on your PATH?",
+            name.to_string_lossy()
+        )
+    })
+}
+
+fn require_shell(path: Option<&OsStr>, dir: &Path) -> std::result::Result<PathBuf, String> {
+    find_shell(path, dir)
+        .ok_or_else(|| "`sh` was not found. On Windows it comes with Git for Windows".into())
+}
+
+/// Whether the program that a command starts can be found. The error is the explanation.
+pub(crate) fn check_program(repo: &Repo, command: &Command) -> std::result::Result<(), String> {
+    let (path, dir) = search_path(repo, command);
+    if !dir.is_dir() {
+        return Err(format!("the folder {} does not exist", dir.display()));
+    }
+    match &command.run {
+        Script::Shell(_) => require_shell(path.as_deref(), &dir).map(drop),
+        Script::Direct(words) => match words.first() {
+            Some(Word::Literal(name)) => find_program(OsStr::new(name), path, &dir).map(drop),
+            _ => Ok(()),
+        },
+    }
 }
 
 fn find_shell(path: Option<&OsStr>, dir: &Path) -> Option<PathBuf> {

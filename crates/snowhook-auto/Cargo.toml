@@ -1,0 +1,16 @@
+[package]
+name = "snowhook-auto"
+description = "Installs Snowhook's Git hooks when a project's tests are built"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[build-dependencies]
+snowhook-core = { version = "0.1.0", path = "../snowhook-core" }

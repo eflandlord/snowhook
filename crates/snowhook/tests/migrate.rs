@@ -1,0 +1,188 @@
+mod common;
+
+use common::{OWN_HOOK, Repo};
+use snowhook_core::config::{Config, HookName, Script, Word};
+
+/// A package with these dependencies.
+fn with_cargo(dependencies: &str) -> Repo {
+    let repo = Repo::new();
+    package(&repo, "Cargo.toml", dependencies);
+    repo
+}
+
+fn package(repo: &Repo, path: &str, dependencies: &str) {
+    let text = format!("[package]\nname = \"x\"\nedition = \"2021\"\n{dependencies}");
+    repo.write(path, &text);
+    repo.write(&path.replace("Cargo.toml", "src/lib.rs"), "");
+}
+
+/// Every command as "hook: line".
+fn commands(repo: &Repo) -> Vec<String> {
+    let config = Config::parse(&repo.read("snowhook.toml"), "snowhook.toml").unwrap();
+    let line = |script: &Script| match script {
+        Script::Shell(line) => line.clone(),
+        Script::Direct(words) => {
+            let words: Vec<_> = words
+                .iter()
+                .map(|word| match word {
+                    Word::Literal(text) => text.as_str(),
+                    _ => "{}",
+                })
+                .collect();
+            words.join(" ")
+        }
+    };
+    config
+        .hooks
+        .iter()
+        .flat_map(|(hook, settings)| {
+            settings
+                .commands
+                .iter()
+                .map(move |command| format!("{hook}: {}", line(&command.run)))
+        })
+        .collect()
+}
+
+#[test]
+fn the_default_setup_is_previewed_then_written() {
+    let repo = with_cargo("[dev-dependencies]\ncargo-husky = \"1\"\n");
+    let cargo = repo.read("Cargo.toml");
+    let text = repo.snowhook(&["migrate"]).expect(0);
+    assert!(text.contains("cargo test --workspace"), "{text}");
+    assert!(text.contains("--write"), "{text}");
+    assert!(!repo.exists("snowhook.toml"));
+
+    let text = repo.snowhook(&["migrate", "--write"]).expect(0);
+    assert_eq!(commands(&repo), ["pre-push: cargo test --workspace"]);
+    assert!(text.contains("Cargo.toml:5"), "{text}");
+    assert_eq!(repo.read("Cargo.toml"), cargo);
+}
+
+#[test]
+fn chosen_features_become_commands_in_the_same_order() {
+    let repo = with_cargo(
+        "[dev-dependencies.cargo-husky]\nversion = \"1\"\ndefault-features = false\nfeatures = [\"precommit-hook\", \"postmerge-hook\", \"run-cargo-fmt\", \"run-cargo-clippy\", \"run-cargo-check\"]\n",
+    );
+    repo.snowhook(&["migrate", "--write"]).expect(0);
+    let lines = [
+        "cargo check",
+        "cargo clippy -- -D warnings",
+        "cargo fmt -- --check",
+    ];
+    let expected: Vec<_> = ["pre-commit", "post-merge"]
+        .iter()
+        .flat_map(|hook| lines.iter().map(move |line| format!("{hook}: {line}")))
+        .collect();
+    assert_eq!(commands(&repo), expected);
+}
+
+#[test]
+fn a_workspace_dependency_is_found() {
+    let repo = Repo::new();
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"a\"]\n[workspace.dependencies]\ncargo-husky = { version = \"1\", default-features = false, features = [\"prepush-hook\"] }\n",
+    );
+    package(
+        &repo,
+        "a/Cargo.toml",
+        "[dev-dependencies]\ncargo-husky = { workspace = true, features = [\"run-cargo-fmt\", \"run-for-all\"] }\n",
+    );
+    let text = repo.snowhook(&["migrate", "--write"]).expect(0);
+    assert_eq!(commands(&repo), ["pre-push: cargo fmt --all -- --check"]);
+    assert!(
+        text.contains("Cargo.toml:4") && text.replace('\\', "/").contains("a/Cargo.toml:5"),
+        "{text}"
+    );
+}
+
+#[test]
+fn user_hooks_are_kept_and_called() {
+    let repo = with_cargo(
+        "[dev-dependencies]\ncargo-husky = { version = \"1\", default-features = false, features = [\"user-hooks\"] }\n",
+    );
+    repo.write_script(
+        ".cargo-husky/hooks/pre-commit",
+        "#!/bin/sh\necho mine-ran\nexit 1\n",
+    );
+    repo.write_script(
+        ".cargo-husky/hooks/commit-msg",
+        "#!/bin/sh\ncat \"$1\"\nexit 1\n",
+    );
+    repo.write(".cargo-husky/hooks/README", "text");
+    repo.snowhook(&["migrate", "--write"]).expect(0);
+    repo.snowhook(&["install"]).expect(0);
+    let run = repo.git_in(&repo.root, &["commit", "--allow-empty", "-m", "x"]);
+    assert_ne!(run.code, 0);
+    assert!(run.text.contains("mine-ran"), "{}", run.text);
+    repo.write("message", "the message");
+    let text = repo
+        .snowhook(&["run", "commit-msg", "--", "message"])
+        .expect(1);
+    assert!(text.contains("the message"), "{text}");
+}
+
+#[test]
+fn it_refuses_without_cargo_husky_or_with_a_config() {
+    let repo = with_cargo("");
+    let text = repo.snowhook(&["migrate"]).expect(2);
+    assert!(text.contains("cargo-husky"), "{text}");
+    let repo = with_cargo("[dev-dependencies]\ncargo-husky = \"1\"\n");
+    repo.write("snowhook.toml", "# mine\n");
+    repo.snowhook(&["migrate", "--write"]).expect(2);
+    assert_eq!(repo.read("snowhook.toml"), "# mine\n");
+}
+
+#[test]
+fn it_never_touches_installed_hooks() {
+    let repo = with_cargo("[dev-dependencies]\ncargo-husky = \"1\"\n");
+    repo.write_script(".git/hooks/pre-push", OWN_HOOK);
+    repo.snowhook(&["migrate", "--write"]).expect(0);
+    assert_eq!(repo.read(".git/hooks/pre-push"), OWN_HOOK);
+    assert_eq!(
+        Config::parse(&repo.read("snowhook.toml"), "x")
+            .unwrap()
+            .hooks
+            .keys()
+            .collect::<Vec<_>>(),
+        [&HookName::PrePush]
+    );
+}
+
+#[test]
+fn only_the_projects_own_packages_count() {
+    let repo = with_cargo(
+        "[dev-dependencies]\ncargo-husky = { version = \"1\", default-features = false, features = [\"precommit-hook\", \"run-cargo-fmt\"] }\n",
+    );
+    package(
+        &repo,
+        "vendor/foo/Cargo.toml",
+        "[dev-dependencies]\ncargo-husky = \"1\"\n",
+    );
+    repo.snowhook(&["migrate", "--write"]).expect(0);
+    assert_eq!(commands(&repo), ["pre-commit: cargo fmt -- --check"]);
+}
+
+#[test]
+fn a_renamed_dependency_is_found() {
+    let repo =
+        with_cargo("[dev-dependencies]\nhusky = { package = \"cargo-husky\", version = \"1\" }\n");
+    let text = repo.snowhook(&["migrate"]).expect(0);
+    assert!(text.contains("cargo test"), "{text}");
+    let text = repo.snowhook(&["migrate", "--write"]).expect(0);
+    assert!(text.contains("Cargo.toml:5"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_script_that_cannot_run_is_left_out() {
+    let repo = with_cargo(
+        "[dev-dependencies]\ncargo-husky = { version = \"1\", default-features = false, features = [\"user-hooks\"] }\n",
+    );
+    repo.write(".cargo-husky/hooks/pre-commit", "#!/bin/sh\n");
+    repo.write_script(".cargo-husky/hooks/pre-push", "#!/bin/sh\n");
+    let text = repo.snowhook(&["migrate", "--write"]).expect(0);
+    assert!(text.contains("pre-commit is not executable"), "{text}");
+    assert_eq!(commands(&repo).len(), 1);
+}
