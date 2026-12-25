@@ -27,6 +27,7 @@ For completion in editors with a TOML extension, put this in the first line when
 | `cwd` | the root | The folder to run in, relative to the root. Patterns and file names are then relative to this folder |
 | `env` | none | Extra environment variables, such as `{ RUST_LOG = "debug" }` |
 | `shell` | `false` | Runs the line with `sh`, on Windows too. It allows pipes and variables |
+| `stages_files` | `false` | Lets a `pre-commit` command change what is staged, as `lint-staged` does |
 
 `run` can contain two placeholders, each as a separate word:
 
@@ -51,6 +52,17 @@ A deleted file lets a command run, but it is never passed as `{staged_files}`.
 Commands read the files on disk. When a file is only partly staged, Snowhook names it in a warning, because the check then also covers the part that you do not commit.
 
 When a `pre-commit` command changes files, the hook fails and lists them. Look at the changes, stage them, and commit again. Snowhook never stages anything itself.
+
+The hook also fails when a command stages or unstages files, because you would commit something you have not seen. Look at it with `git diff --cached`, and commit again. For a tool that you trust to do this, set `stages_files = true`:
+
+```toml
+[[hooks.pre-commit.commands]]
+name = "lint-staged"
+run = "npx lint-staged"
+stages_files = true
+```
+
+The permission covers only that command. With `parallel = true` it covers the whole hook, because Snowhook cannot tell which command changed a file.
 
 ## `[messages]`
 

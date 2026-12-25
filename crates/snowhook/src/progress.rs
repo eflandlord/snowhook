@@ -87,6 +87,22 @@ impl Progress {
             println!("{}", list(&report.changed_files));
             println!("Look at the changes, stage them with `git add`, and commit again.");
         }
+        if !report.staged_files.is_empty() {
+            println!(
+                "\n{RED}{}{RED:#} changed what is staged for these files, so the commit was stopped:",
+                "The commands"
+            );
+            println!("{}", list(&report.staged_files));
+            println!(
+                "{}",
+                if report.forgets_staged {
+                    "Look at these files, stage them with `git add`, and commit again without `-a` or file names."
+                } else {
+                    "Look at the changes with `git diff --cached`, and commit again."
+                }
+            );
+            println!("To let a command do this, add `stages_files = true` to it in snowhook.toml.");
+        }
         let count = |wanted: fn(&Status) -> bool| {
             report
                 .outcomes

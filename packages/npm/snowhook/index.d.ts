@@ -134,4 +134,8 @@ export interface Command {
    * Whether to run the line with `sh`, for pipes and variables
    */
   shell?: boolean;
+  /**
+   * Whether a pre-commit command may change what is staged, as lint-staged does
+   */
+  stages_files?: boolean;
 }
