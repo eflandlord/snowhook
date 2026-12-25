@@ -4,7 +4,9 @@ use std::fs;
 use std::io::Write;
 use std::process::Stdio;
 
-use common::{BIN, Repo, Run, shell};
+#[cfg(unix)]
+use common::Run;
+use common::{BIN, Repo, shell};
 
 /// A shell line that prints each argument it received on its own line, in brackets.
 const PRINT_FILES: &str = r#"for f in {staged_files}; do echo "[$f]"; done; false"#;
