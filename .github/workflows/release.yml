@@ -90,6 +90,12 @@ jobs:
       - name: Build the program and the wheel
         run: uvx maturin==1.17.0 build --release --locked --target "$TARGET" --out dist
         working-directory: packages/python
+      # maturin tags a wheel for musl only. This program needs no library, so it runs everywhere.
+      - name: Let every Linux system install the wheel
+        if: runner.os == 'Linux'
+        run: |
+          arch=${TARGET%%-*}
+          uvx wheel==0.48.0 tags --remove --platform-tag "manylinux_2_17_$arch.musllinux_1_1_$arch" packages/python/dist/*.whl
       - name: Pack the program
         run: |
           mkdir -p "out/programs/$TARGET" out/archives out/wheels
@@ -135,10 +141,14 @@ jobs:
         working-directory: packages/python
       - name: npm packages
         run: node packages/npm/build.js out/programs out/npm
-      - name: Try the wheel and the npm package on this system
+      - name: Try the wheel on Ubuntu and on Alpine
+        run: |
+          uvx --from out/wheels/*manylinux*x86_64.whl snowhook pr --title "feat: add login"
+          docker run --rm -v "$PWD/out/wheels:/wheels:ro" python:3.14-alpine sh -c \
+            'pip install -q --root-user-action=ignore --no-index --find-links /wheels --only-binary :all: snowhook && snowhook pr --title "feat: add login"'
+      - name: Try the npm package
         run: |
           chmod +x out/programs/*/*
-          uvx --from out/wheels/*musllinux*x86_64.whl snowhook pr --title "feat: add login"
           npm ci --prefix packages/npm --ignore-scripts
           SNOWHOOK_PROGRAM=$PWD/out/programs/x86_64-unknown-linux-musl/snowhook npm test --prefix packages/npm
       - run: rustup toolchain install stable --profile minimal && rustup default stable

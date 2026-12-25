@@ -8,7 +8,6 @@ edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/eflandlord/snowhook"
-homepage = "https://github.com/eflandlord/snowhook"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
