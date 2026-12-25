@@ -14,6 +14,7 @@ use snowhook_core::messages::check_commit;
 use snowhook_core::runner::Run;
 use snowhook_core::{Error, Result};
 
+mod github;
 mod pr;
 mod progress;
 
@@ -56,6 +57,10 @@ enum Command {
         /// Used by the hook script: skip the check when snowhook.toml has no [messages]
         #[arg(long, hide = true)]
         hook: bool,
+        /// Used by the GitHub Action: the message is from a commit, so it has no comments, and the
+        /// result becomes annotations and a job summary
+        #[arg(long, hide = true)]
+        github: bool,
     },
     /// Check the title and body of a pull request
     Pr(pr::Args),
@@ -64,7 +69,13 @@ enum Command {
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
-    let result = match Cli::parse().command {
+    let command = Cli::parse().command;
+    let for_github = match &command {
+        Command::CommitMsg { github, .. } => *github,
+        Command::Pr(args) => args.for_github(),
+        _ => false,
+    };
+    let result = match command {
         Command::Install { force } => install(force),
         Command::Uninstall => remove(),
         Command::Run {
@@ -73,14 +84,18 @@ fn main() -> ExitCode {
             verbose,
             args,
         } => run(&hook, all_files, verbose, &args),
-        Command::CommitMsg { file, hook } => commit_msg(&file, hook),
+        Command::CommitMsg { file, hook, github } => commit_msg(&file, hook, github),
         Command::Pr(args) => pr::run(&args),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(error) => {
-            eprintln!("snowhook: {error}");
+            if for_github {
+                github::report_error(&error);
+            } else {
+                eprintln!("snowhook: {error}");
+            }
             ExitCode::from(2)
         }
     }
@@ -198,7 +213,7 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-fn commit_msg(file: &Path, from_hook: bool) -> Result<bool> {
+fn commit_msg(file: &Path, from_hook: bool, for_github: bool) -> Result<bool> {
     let repo = Repo::discover(&current_dir()?)?;
     let messages = load_config(repo.as_ref())?.and_then(|config| config.messages);
     if from_hook && messages.is_none() {
@@ -212,12 +227,22 @@ fn commit_msg(file: &Path, from_hook: bool) -> Result<bool> {
     }
     let text = read_text(file)?;
     let comment = match &repo {
+        _ if for_github => None,
         Some(repo) if from_hook && repo.keeps_comments() => None,
         Some(repo) => Some(repo.comment_prefix()),
         None => Some("#".into()),
     };
     let checked = check_commit(&text, &messages.unwrap_or_default(), comment.as_deref());
-    if checked.problems.is_empty() {
+    let passed = checked.problems.is_empty();
+    if for_github {
+        let part = pr::Part::Checked {
+            problems: checked.problems,
+            suggestion: checked.suggestion,
+        };
+        github::report(&[("Commit message", &part)])?;
+        return Ok(passed);
+    }
+    if passed {
         return Ok(true);
     }
     eprintln!("snowhook: the commit message needs a change:");

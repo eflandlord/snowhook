@@ -18,7 +18,8 @@ pub struct PullRequest {
     pub title: String,
     /// GitHub sends null for an empty body.
     pub body: Option<String>,
-    pub user: User,
+    /// Null when the account was deleted.
+    pub user: Option<User>,
 }
 
 #[derive(Debug, Deserialize)]
