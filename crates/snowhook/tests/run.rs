@@ -279,6 +279,91 @@ fn fails_when_a_pre_commit_command_changes_files() {
     );
 }
 
+const STAGES: &str = "stages_files = true\n";
+
+#[test]
+fn fails_when_a_pre_commit_command_stages_files() {
+    let repo = Repo::with_config(&shell(
+        "pre-commit",
+        "fixer",
+        "echo fixed > a.txt; echo new > new.txt; git add a.txt new.txt; git rm -q --cached gone.txt",
+        "",
+    ));
+    for name in ["a.txt", "b.txt", "gone.txt"] {
+        repo.write(name, "raw\n");
+    }
+    repo.git(&["add", "-A"]);
+    let run = repo.git_in(&repo.root, &["commit", "-m", "x"]);
+    assert_eq!(run.code, 0, "no hook is installed yet: {}", run.text);
+    repo.snowhook(&["install"]).expect(0);
+    repo.write("a.txt", "raw again\n");
+    repo.write("b.txt", "raw again\n");
+    let run = repo.git_in(&repo.root, &["commit", "-am", "y"]);
+    assert_ne!(run.code, 0, "{}", run.text);
+    let staged = run
+        .text
+        .split("what is staged")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{}", run.text));
+    for name in ["a.txt", "new.txt", "gone.txt"] {
+        assert!(staged.contains(name), "{name}: {}", run.text);
+    }
+    assert!(!staged.contains("b.txt"), "{}", run.text);
+    assert!(staged.contains("stages_files = true"), "{}", run.text);
+}
+
+#[test]
+fn a_command_may_stage_files_when_the_config_says_so() {
+    let fix =
+        "echo fixed > a.txt; echo fixed > half.txt; git add a.txt half.txt; echo edit >> half.txt";
+    for parallel in ["", "[hooks.pre-commit]\nparallel = true\n"] {
+        let repo =
+            Repo::with_config(&(parallel.to_owned() + &shell("pre-commit", "fixer", fix, STAGES)));
+        repo.write("a.txt", "raw\n");
+        repo.write("half.txt", "raw\n");
+        repo.git(&["add", "-A"]);
+        repo.write("half.txt", "raw\nedit\n");
+        repo.snowhook(&["run", "pre-commit"]).expect(0);
+        assert_eq!(repo.git(&["show", ":a.txt"]).trim(), "fixed");
+    }
+}
+
+#[test]
+fn permission_to_stage_covers_only_that_command() {
+    let trusted = |line| shell("pre-commit", "trusted", line, STAGES);
+    let other = |line| shell("pre-commit", "other", line, "");
+    let stage = "echo $$ > a.txt; git add a.txt";
+    for (config, expected) in [
+        (other(stage) + &trusted("true"), "what is staged"),
+        (trusted(stage) + &other(stage), "what is staged"),
+        (
+            trusted(stage) + &other("echo x > a.txt"),
+            "changed these files",
+        ),
+        // It may stage its changes, not leave them behind.
+        (trusted("echo x > a.txt"), "changed these files"),
+    ] {
+        let repo = Repo::with_config(&config);
+        repo.write("a.txt", "raw\n");
+        repo.git(&["add", "-A"]);
+        let text = repo.snowhook(&["run", "pre-commit"]).expect(1);
+        assert!(
+            text.contains(expected) && text.contains("a.txt"),
+            "{config}{text}"
+        );
+    }
+}
+
+#[test]
+fn only_a_pre_commit_command_can_have_stages_files() {
+    let repo = Repo::with_config(&shell("pre-push", "x", "true", STAGES));
+    let text = repo.snowhook(&["run", "pre-push"]).expect(2);
+    assert!(
+        text.contains("snowhook.toml:") && text.contains("pre-commit"),
+        "{text}"
+    );
+}
+
 #[test]
 fn hook_arguments_are_passed_only_where_asked() {
     let repo = Repo::with_config(
@@ -479,12 +564,22 @@ fn a_background_process_does_not_hold_up_the_hook() {
 
 #[cfg(unix)]
 #[test]
-fn ctrl_c_stops_the_whole_process_tree() {
+fn every_way_to_stop_ends_the_whole_process_tree() {
+    // Ctrl+C, Ctrl+\\, a closed terminal, and `kill`.
+    std::thread::scope(|scope| {
+        for signal in ["-INT", "-QUIT", "-HUP", "-TERM"] {
+            scope.spawn(move || stops_the_whole_process_tree(signal));
+        }
+    });
+}
+
+#[cfg(unix)]
+fn stops_the_whole_process_tree(signal: &str) {
     use std::os::unix::process::ExitStatusExt;
     let repo = Repo::with_config(&shell(
         "pre-commit",
         "slow",
-        "sh -c 'echo $$ > pid; sleep 30; echo > survived'; true",
+        "sh -c 'trap \"echo > cleaned; exit\" TERM; echo $$ > pid; sleep 30 & wait; echo > survived'; true",
         "",
     ));
     let child = repo
@@ -505,15 +600,19 @@ fn ctrl_c_stops_the_whole_process_tree() {
     }
     let start = std::time::Instant::now();
     std::process::Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
+        .args([signal, &child.id().to_string()])
         .status()
         .unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(start.elapsed().as_secs() < 10);
-    assert_eq!(output.status.signal(), None, "Snowhook must exit by itself");
+    assert_eq!(output.status.signal(), None, "{signal} killed Snowhook");
     let run = Run::from(output);
     assert!(run.text.contains("interrupted"), "{}", run.text);
     run.expect(1);
+    assert!(
+        repo.exists("cleaned"),
+        "{signal}: the command could not clean up"
+    );
     let pid = fs::read_to_string(&pid_file).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(100));
     let alive = std::process::Command::new("kill")
@@ -522,7 +621,7 @@ fn ctrl_c_stops_the_whole_process_tree() {
         .status()
         .unwrap()
         .success();
-    assert!(!alive, "the grandchild {pid} is still running");
+    assert!(!alive, "{signal}: the grandchild {pid} is still running");
 }
 
 #[test]

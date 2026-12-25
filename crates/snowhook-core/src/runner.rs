@@ -1,6 +1,6 @@
 //! Runs the commands of one hook.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Command, Hook, HookName, Script, Word, hook_arg_variable};
 use crate::error::{Error, Result};
-use crate::git::{Change, Repo};
+use crate::git::{Change, Repo, Staged, Unstaged};
 
 /// How long a command gets to stop by itself after Ctrl+C.
 const GRACE: Duration = Duration::from_secs(3);
@@ -61,6 +61,8 @@ pub struct Report {
     pub outcomes: Vec<Outcome>,
     /// Tracked files that a pre-commit command changed.
     pub changed_files: Vec<PathBuf>,
+    /// Files that a pre-commit command staged or unstaged without permission.
+    pub staged_files: Vec<PathBuf>,
     pub interrupted: bool,
 }
 
@@ -68,7 +70,10 @@ impl Report {
     pub fn passed(&self) -> bool {
         let fine =
             |outcome: &Outcome| matches!(outcome.status, Status::Passed | Status::Skipped(_));
-        !self.interrupted && self.changed_files.is_empty() && self.outcomes.iter().all(fine)
+        !self.interrupted
+            && self.changed_files.is_empty()
+            && self.staged_files.is_empty()
+            && self.outcomes.iter().all(fine)
     }
 }
 
@@ -80,21 +85,68 @@ struct Job<'a> {
     files: Option<Vec<OsString>>,
 }
 
+/// Notices what pre-commit commands do to tracked files and to what is staged.
+struct Watch {
+    unstaged: Unstaged,
+    staged: Staged,
+    changed_files: BTreeSet<PathBuf>,
+    staged_files: BTreeSet<PathBuf>,
+}
+
+impl Watch {
+    fn start(repo: &Repo) -> Result<Self> {
+        let (unstaged, staged) = Self::read(repo)?;
+        Ok(Watch {
+            unstaged,
+            staged,
+            changed_files: BTreeSet::new(),
+            staged_files: BTreeSet::new(),
+        })
+    }
+
+    fn read(repo: &Repo) -> Result<(Unstaged, Staged)> {
+        thread::scope(|scope| {
+            let staged = scope.spawn(|| repo.staged());
+            let unstaged = repo.unstaged()?;
+            let staged = staged.join().expect("reading the index does not panic");
+            Ok((unstaged, staged?))
+        })
+    }
+
+    /// Records what changed since the last look.
+    fn look(&mut self, repo: &Repo, may_stage: bool) -> Result<()> {
+        let (unstaged, staged) = Self::read(repo)?;
+        let staged_files = staged.changed_since(&self.staged);
+        let changed_files = unstaged.changed_since(&self.unstaged);
+        self.changed_files
+            .extend(changed_files.difference(&staged_files).cloned());
+        if !may_stage {
+            self.staged_files.extend(staged_files);
+        }
+        (self.unstaged, self.staged) = (unstaged, staged);
+        Ok(())
+    }
+}
+
 impl Run<'_> {
     /// Runs the hook, reporting progress through `on_event`. Outcomes come back in config order.
     pub fn execute(&self, mut on_event: impl FnMut(Event)) -> Result<Report> {
         // Both answers come from Git, so ask at the same time.
         let (jobs, before) = thread::scope(|scope| {
             let before =
-                (self.name == HookName::PreCommit).then(|| scope.spawn(|| self.repo.unstaged()));
+                (self.name == HookName::PreCommit).then(|| scope.spawn(|| Watch::start(self.repo)));
             let jobs = self.jobs();
             let before =
                 before.map(|thread| thread.join().expect("reading the status does not panic"));
             Ok((jobs?, before.transpose()?))
         })?;
         let runs_any = jobs.iter().any(|job| job.files.is_some());
-        let before = before.filter(|_| runs_any);
-        if let Some(unstaged) = before.as_ref().filter(|unstaged| !unstaged.is_empty()) {
+        let mut watch = before.filter(|_| runs_any);
+        if let Some(unstaged) = watch
+            .as_ref()
+            .map(|watch| &watch.unstaged)
+            .filter(|unstaged| !unstaged.is_empty())
+        {
             let staged = self.repo.staged_files()?;
             let partly: Vec<_> = staged
                 .into_iter()
@@ -106,15 +158,24 @@ impl Run<'_> {
             }
         }
 
-        let outcomes = self.run_jobs(&jobs, &mut on_event);
+        let outcomes = self.run_jobs(&jobs, watch.as_mut(), &mut on_event);
 
-        let changed_files = match before {
-            Some(before) => self.repo.unstaged()?.changed_since(&before),
-            None => Vec::new(),
+        let (changed_files, staged_files) = match watch {
+            Some(mut watch) => {
+                // Commands that run at the same time cannot be told apart.
+                let may_stage = self.hook.parallel
+                    && jobs
+                        .iter()
+                        .any(|job| job.files.is_some() && job.command.stages_files);
+                watch.look(self.repo, may_stage)?;
+                (watch.changed_files, watch.staged_files)
+            }
+            None => Default::default(),
         };
         Ok(Report {
             outcomes,
-            changed_files,
+            changed_files: changed_files.into_iter().collect(),
+            staged_files: staged_files.into_iter().collect(),
             interrupted: self.stopping(),
         })
     }
@@ -174,7 +235,12 @@ impl Run<'_> {
         Ok(jobs)
     }
 
-    fn run_jobs(&self, jobs: &[Job], on_event: &mut impl FnMut(Event)) -> Vec<Outcome> {
+    fn run_jobs(
+        &self,
+        jobs: &[Job],
+        watch: Option<&mut Watch>,
+        on_event: &mut impl FnMut(Event),
+    ) -> Vec<Outcome> {
         enum Message {
             Started(usize),
             Finished(usize, Outcome),
@@ -188,12 +254,13 @@ impl Run<'_> {
         };
         let queue = Mutex::new((0..jobs.len()).collect::<VecDeque<_>>());
         let failed = AtomicBool::new(false);
+        let watch = Mutex::new(watch);
         let mut outcomes: Vec<Option<Outcome>> = jobs.iter().map(|_| None).collect();
         thread::scope(|scope| {
             let (sender, receiver) = mpsc::channel();
             for _ in 0..workers {
                 let sender = sender.clone();
-                let (queue, failed) = (&queue, &failed);
+                let (queue, failed, watch) = (&queue, &failed, &watch);
                 scope.spawn(move || {
                     loop {
                         let next = queue
@@ -215,7 +282,13 @@ impl Run<'_> {
                         let (status, output) = match (skipped, &job.files) {
                             (None, Some(files)) => {
                                 let _ = sender.send(Message::Started(index));
-                                self.run_command(job, files)
+                                if job.command.stages_files && !self.hook.parallel {
+                                    let mut watch =
+                                        watch.lock().unwrap_or_else(|lock| lock.into_inner());
+                                    self.run_and_let_stage(job, files, watch.as_deref_mut())
+                                } else {
+                                    self.run_command(job, files)
+                                }
                             }
                             (reason, _) => {
                                 (Status::Skipped(reason.unwrap_or_default()), Vec::new())
@@ -246,6 +319,26 @@ impl Run<'_> {
             }
         });
         outcomes.into_iter().flatten().collect()
+    }
+
+    /// Looks before and after the command, so that its permission covers no other command.
+    fn run_and_let_stage(
+        &self,
+        job: &Job,
+        files: &[OsString],
+        watch: Option<&mut Watch>,
+    ) -> (Status, Vec<u8>) {
+        let Some(watch) = watch else {
+            return self.run_command(job, files);
+        };
+        if let Err(error) = watch.look(self.repo, false) {
+            return (Status::Failed(error.to_string()), Vec::new());
+        }
+        let (status, output) = self.run_command(job, files);
+        match watch.look(self.repo, true) {
+            Err(error) if status == Status::Passed => (Status::Failed(error.to_string()), output),
+            _ => (status, output),
+        }
     }
 
     fn run_command(&self, job: &Job, files: &[OsString]) -> (Status, Vec<u8>) {

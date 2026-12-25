@@ -90,6 +90,8 @@ pub struct Command {
     /// Relative to the repository root, with `/` between folders.
     pub cwd: Option<String>,
     pub env: BTreeMap<String, String>,
+    /// Whether a pre-commit command may change what is staged.
+    pub stages_files: bool,
 }
 
 /// What a command runs, with its placeholders found.
@@ -225,6 +227,7 @@ struct RawCommand {
     env: BTreeMap<String, String>,
     #[serde(default)]
     shell: bool,
+    stages_files: Option<Spanned<bool>>,
 }
 
 /// One glob or a list of them.
@@ -290,6 +293,12 @@ impl Config {
                         format!("{name} has two commands named `{}`", command.name.get_ref());
                     return Err(source.error(command.name.span(), &message));
                 }
+                if let Some(stages) = &command.stages_files
+                    && name != HookName::PreCommit
+                {
+                    let message = "`stages_files` only works for pre-commit commands";
+                    return Err(source.error(stages.span(), message));
+                }
             }
             let commands = hook
                 .commands
@@ -344,6 +353,7 @@ impl Source<'_> {
             files: FileFilter { glob, exclude },
             cwd,
             env: raw.env,
+            stages_files: raw.stages_files.is_some_and(Spanned::into_inner),
         })
     }
 

@@ -1,6 +1,6 @@
 //! Everything Snowhook asks Git. It only reads: nothing here stages, stashes or resets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
@@ -179,6 +179,14 @@ impl Repo {
         self.changes(["diff", "--cached"], [])
     }
 
+    pub fn staged(&self) -> Result<Staged> {
+        let output = self.raw(["diff", "--cached", "--no-abbrev"], [])?;
+        let entries = raw_entries(&output)
+            .map(|(fields, path)| (path_from_bytes(path), fields.to_owned()))
+            .collect();
+        Ok(Staged(entries))
+    }
+
     pub fn unstaged(&self) -> Result<Unstaged> {
         let changes = self.changes(["diff"], [])?;
         Ok(Unstaged(
@@ -332,13 +340,25 @@ impl Repo {
         command: [&str; N],
         revisions: impl IntoIterator<Item = OsString>,
     ) -> Result<Vec<Change>> {
+        Ok(parse_raw(&self.raw(command, revisions)?))
+    }
+
+    fn raw<const N: usize>(
+        &self,
+        command: [&str; N],
+        revisions: impl IntoIterator<Item = OsString>,
+    ) -> Result<Vec<u8>> {
         let mut args: Vec<OsString> = command.map(OsString::from).to_vec();
         args.extend(["--raw", "-z", "--no-renames", "--no-ext-diff"].map(OsString::from));
         args.extend(revisions);
         args.push("--".into());
-        Ok(parse_raw(&self.git(args)?))
+        self.git(args)
     }
 }
+
+/// What is staged: the modes, IDs and status that Git gives each file.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Staged(BTreeMap<PathBuf, Vec<u8>>);
 
 impl Unstaged {
     pub fn is_empty(&self) -> bool {
@@ -350,16 +370,27 @@ impl Unstaged {
     }
 
     /// Tracked files whose content differs between the two moments.
-    pub fn changed_since(&self, earlier: &Unstaged) -> Vec<PathBuf> {
-        let mut paths: Vec<_> = self.0.keys().chain(earlier.0.keys()).collect();
-        paths.sort();
-        paths.dedup();
-        paths
-            .into_iter()
-            .filter(|path| self.0.get(*path) != earlier.0.get(*path))
-            .cloned()
-            .collect()
+    pub fn changed_since(&self, earlier: &Unstaged) -> BTreeSet<PathBuf> {
+        differences(&self.0, &earlier.0)
     }
+}
+
+impl Staged {
+    /// Files that were staged, unstaged or staged differently between the two moments.
+    pub fn changed_since(&self, earlier: &Staged) -> BTreeSet<PathBuf> {
+        differences(&self.0, &earlier.0)
+    }
+}
+
+fn differences<T: PartialEq>(
+    now: &BTreeMap<PathBuf, T>,
+    earlier: &BTreeMap<PathBuf, T>,
+) -> BTreeSet<PathBuf> {
+    now.keys()
+        .chain(earlier.keys())
+        .filter(|path| now.get(*path) != earlier.get(*path))
+        .cloned()
+        .collect()
 }
 
 /// Lists the files of each commit. `-c` adds what a merge changed by hand, and nothing that
@@ -371,30 +402,31 @@ const SUBMODULE: &[u8] = b"160000";
 
 /// Reads `:<old mode> <new mode> <old id> <new id> <status>` NUL `<path>` NUL, repeated.
 /// A merge has one more colon, mode and ID, and a letter of status for each parent.
-fn parse_raw(output: &[u8]) -> Vec<Change> {
-    let mut changes = Vec::new();
+fn raw_entries(output: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     let mut parts = output.split(|byte| *byte == 0);
-    while let Some(part) = parts.next() {
-        let part = part.trim_ascii_start();
-        let colons = part.iter().take_while(|byte| **byte == b':').count();
-        if colons == 0 {
-            continue;
+    std::iter::from_fn(move || {
+        loop {
+            let fields = parts.next()?.trim_ascii_start();
+            if fields.starts_with(b":") {
+                return Some((fields, parts.next()?));
+            }
         }
-        let Some(path) = parts.next() else { break };
-        let fields: Vec<_> = part[colons..].split(|byte| *byte == b' ').collect();
-        if fields
-            .iter()
-            .take(colons + 1)
-            .any(|mode| *mode == SUBMODULE)
-        {
-            continue;
-        }
-        changes.push(Change {
-            path: path_from_bytes(path),
-            deleted: fields.last().is_some_and(|status| status.starts_with(b"D")),
-        });
-    }
-    changes
+    })
+}
+
+/// The changes in the output of `--raw`, without submodules.
+fn parse_raw(output: &[u8]) -> Vec<Change> {
+    raw_entries(output)
+        .filter_map(|(fields, path)| {
+            let colons = fields.iter().take_while(|byte| **byte == b':').count();
+            let fields: Vec<_> = fields[colons..].split(|byte| *byte == b' ').collect();
+            let mut modes = fields.iter().take(colons + 1);
+            (!modes.any(|mode| *mode == SUBMODULE)).then(|| Change {
+                path: path_from_bytes(path),
+                deleted: fields.last().is_some_and(|status| status.starts_with(b"D")),
+            })
+        })
+        .collect()
 }
 
 /// `None` for anything that is not a normal file or a symlink, such as a pipe.

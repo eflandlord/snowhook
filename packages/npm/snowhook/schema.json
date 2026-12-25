@@ -243,6 +243,11 @@
           "description": "Whether to run the line with `sh`, for pipes and variables",
           "type": "boolean",
           "default": false
+        },
+        "stages_files": {
+          "description": "Whether a pre-commit command may change what is staged, as lint-staged does",
+          "type": "boolean",
+          "default": false
         }
       }
     }
