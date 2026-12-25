@@ -1,0 +1,22 @@
+[package]
+name = "snowhook"
+description = "A fast Git hooks manager that also checks commit messages and pull requests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anstream = "1.0.1"
+anstyle = "1.0.15"
+clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = { version = "3.5.4", features = ["termination"] }
+snowhook-core = { version = "0.1.0", path = "../snowhook-core" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
