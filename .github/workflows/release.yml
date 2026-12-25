@@ -1,0 +1,273 @@
+# Builds every package. A tag such as v1.2.3 also publishes them, after someone approves it in the
+# `release` environment. See docs/releasing.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - packages/*/pyproject.toml
+      - packages/npm/build.js
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Check the version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        name: Every place must have the same version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "snowhook").version')
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          grep -qF "default: \"$version\"" action/action.yml || { echo "::error::action/action.yml has another version than $version"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has $version"
+            exit 1
+          fi
+      # GitHub creates a missing environment without rules, and would then publish without asking.
+      - name: The release environment must ask for approval
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rules=$(gh api "repos/$GITHUB_REPOSITORY/environments/release" --jq '[.protection_rules[].type] | join(" ")' || true)
+          [[ " $rules " == *" required_reviewers "* ]] || { echo "::error::Add required reviewers to the release environment first. See docs/releasing.md."; exit 1; }
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      EXE: ${{ contains(matrix.target, 'windows') && '.exe' || '' }}
+      # The oldest macOS that Rust itself supports.
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.target == 'x86_64-apple-darwin' && '10.12' || '11.0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # maturin builds the program with Cargo, so the wheel and the archive hold the same one.
+      - name: Build the program and the wheel
+        run: uvx maturin==1.17.0 build --release --locked --target "$TARGET" --out dist
+        working-directory: packages/python
+      # maturin tags a wheel for musl only. This program needs no library, so it runs everywhere.
+      - name: Let every Linux system install the wheel
+        if: runner.os == 'Linux'
+        run: |
+          arch=${TARGET%%-*}
+          uvx wheel==0.48.0 tags --remove --platform-tag "manylinux_2_17_$arch.musllinux_1_1_$arch" packages/python/dist/*.whl
+      - name: Pack the program
+        run: |
+          mkdir -p "out/programs/$TARGET" out/archives out/wheels
+          cp "target/$TARGET/release/snowhook$EXE" "out/programs/$TARGET/"
+          "out/programs/$TARGET/snowhook$EXE" --version
+          tar -czf "out/archives/snowhook-$TARGET.tar.gz" -C "out/programs/$TARGET" "snowhook$EXE"
+          cp packages/python/dist/*.whl out/wheels/
+      - name: Linux programs must not need any library
+        if: runner.os == 'Linux'
+        run: |
+          file "out/programs/$TARGET/snowhook"
+          ! readelf -d "out/programs/$TARGET/snowhook" | grep NEEDED
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.target }}
+          path: out
+          if-no-files-found: error
+
+  package:
+    name: Put the packages together
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: out
+          merge-multiple: true
+      - name: Checksums
+        run: cd out/archives && sha256sum -- *.tar.gz >SHA256SUMS && cat SHA256SUMS
+      - name: Source package for Python
+        run: uvx maturin==1.17.0 sdist --out "$GITHUB_WORKSPACE/out/wheels"
+        working-directory: packages/python
+      - name: npm packages
+        run: node packages/npm/build.js out/programs out/npm
+      - name: Try the wheel on Ubuntu and on Alpine
+        run: |
+          uvx --from out/wheels/*manylinux*x86_64.whl snowhook pr --title "feat: add login"
+          docker run --rm -v "$PWD/out/wheels:/wheels:ro" python:3.14-alpine sh -c \
+            'pip install -q --root-user-action=ignore --no-index --find-links /wheels --only-binary :all: snowhook && snowhook pr --title "feat: add login"'
+      - name: Try the npm package
+        run: |
+          chmod +x out/programs/*/*
+          npm ci --prefix packages/npm --ignore-scripts
+          SNOWHOOK_PROGRAM=$PWD/out/programs/x86_64-unknown-linux-musl/snowhook npm test --prefix packages/npm
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Crates
+        run: cargo package --workspace --locked
+      - run: ls -l out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: |
+            out/archives
+            out/wheels
+            out/npm
+          if-no-files-found: error
+
+  crates:
+    name: Publish to crates.io
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [check, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # crates.io only accepts this for a crate that exists, so the first release needs the secret.
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: env.HAS_TOKEN != 'true'
+      - env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          for crate in snowhook-core snowhook snowhook-auto; do
+            if cargo info --registry crates-io "$crate@$VERSION" >/dev/null 2>&1; then
+              echo "$crate $VERSION is already published"
+            else
+              cargo publish --locked --package "$crate"
+            fi
+          done
+
+  pypi:
+    name: Publish to PyPI
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: out
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: out/wheels
+          skip-existing: true
+
+  npm:
+    name: Publish to npm
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [check, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: out
+      - env:
+          # Only for the first release. Without it, npm signs in through GitHub.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          [ -n "$NODE_AUTH_TOKEN" ] || unset NODE_AUTH_TOKEN
+          # `snowhook` last, because it needs the others.
+          for file in out/npm/snowhook-*-*-"$VERSION".tgz out/npm/snowhook-"$VERSION".tgz; do
+            name=$(jq -r .name "${file%.tgz}.json")
+            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+              echo "$name $VERSION is already published"
+            else
+              npm publish "$file" --access public --provenance
+            fi
+          done
+
+  github:
+    name: Create the GitHub release
+    # The Action downloads from here, so this comes last.
+    needs: [crates, pypi, npm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: out
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/archives/*.tar.gz
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/archives/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
