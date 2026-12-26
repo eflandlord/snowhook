@@ -11,6 +11,10 @@ npm run prepare
 
 From then on, `npm install` sets up the hooks for everyone who clones the repository.
 
+`npm pkg set` replaces a `prepare` script that you already have. In that case, add `&& snowhook install` to the end of yours instead.
+
+`npm ci --omit=dev` leaves Snowhook out but still runs `prepare`, which then fails. If you install that way, such as in a Docker image, use `snowhook install || true` as the script.
+
 `init` writes a `snowhook.toml` with the tools your project already uses. It can look like this:
 
 ```toml

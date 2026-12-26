@@ -64,14 +64,27 @@ pub(super) fn read(repo: &Repo) -> Result<Found> {
             places.push(shown(path));
         }
         match without_package(&text, &setup.names) {
-            Ok(text) => found.edits.push(Edit {
-                path: path.clone(),
-                changes: places
-                    .iter()
-                    .map(|place| format!("{place}: remove {PACKAGE}"))
-                    .collect(),
-                text,
-            }),
+            Ok(new) => {
+                // A line in `[patch]` is not a dependency, so it is still there.
+                let stays: BTreeSet<_> = new.lines().filter(|line| names_package(line)).collect();
+                for (index, line) in text.lines().enumerate() {
+                    if stays.contains(line) {
+                        let place = format!("{}:{}", shown(path), index + 1);
+                        places.retain(|other| *other != place);
+                        found.notes.push(format!(
+                            "{place} still names {PACKAGE}. If nothing needs that line, remove it by hand"
+                        ));
+                    }
+                }
+                found.edits.push(Edit {
+                    path: path.clone(),
+                    changes: places
+                        .iter()
+                        .map(|place| format!("{place}: remove {PACKAGE}"))
+                        .collect(),
+                    text: new,
+                });
+            }
             Err(reason) => found.notes.extend(
                 places
                     .iter()

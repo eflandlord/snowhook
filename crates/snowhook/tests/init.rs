@@ -279,3 +279,17 @@ fn mypy_keeps_the_files_a_project_chose() {
     let (_, text) = init(&[("pyproject.toml", "[tool.mypy]\nstrict = true\n")]);
     assert!(text.contains("run = \"mypy .\""), "{text}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_failed_write_leaves_no_empty_config() {
+    let repo = Repo::new();
+    let line = format!("trap '' XFSZ; ulimit -f 0; exec '{}' init", common::BIN);
+    let output = repo
+        .command("sh", &repo.root)
+        .args(["-c", &line])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!repo.exists("snowhook.toml"));
+}

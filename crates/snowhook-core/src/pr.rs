@@ -101,24 +101,30 @@ pub fn check_body(
         .map(|name| simplify_markdown(name))
         .collect();
     let breaking_sections = ["breaking changes".to_owned(), "breaking change".to_owned()];
-    let mut document = Document::parse(body);
-    for line in &mut document.lines {
-        // Text right above a line of dashes is a heading in Markdown, but rarely meant as one.
-        if line.underlined
-            && !sections
-                .iter()
-                .chain(&breaking_sections)
-                .any(|name| *name == simplify(&line.text))
-        {
-            line.heading = None;
-        }
-    }
-    let unchanged: BTreeSet<String> = templates
+    let known_names: Vec<_> = sections.iter().chain(&breaking_sections).collect();
+    let parse = |markdown: &str| {
+        let mut document = Document::parse(markdown);
+        document.place_lines(&known_names);
+        document
+    };
+    let document = parse(body);
+    let has_section = |name: &str| document.lines.iter().any(|line| line.section == name);
+    // Each line of the templates with its section. An answer may be the same as the text of
+    // another section, but not when that section's heading is gone and only its text is left.
+    let unchanged: BTreeSet<(Option<String>, String)> = templates
         .iter()
-        .flat_map(|template| Document::parse(template).lines)
-        .map(|line| line.key())
+        .flat_map(|template| parse(template).lines)
+        .map(|line| {
+            let key = line.key();
+            let section = Some(line.section).filter(|name| !name.is_empty() && has_section(name));
+            (section, key)
+        })
         .collect();
-    let written = |line: &Line| line.has_content() && !unchanged.contains(&line.key());
+    let is_unchanged = |line: &Line| {
+        unchanged.contains(&(None, line.key()))
+            || unchanged.contains(&(Some(line.section.clone()), line.key()))
+    };
+    let written = |line: &Line| line.has_content() && !is_unchanged(line);
     let mut problems = Vec::new();
 
     for (section, name) in rules.required_sections.iter().zip(&sections) {
@@ -138,7 +144,7 @@ pub fn check_body(
         && !document
             .lines
             .iter()
-            .filter(|line| !unchanged.contains(&line.key()))
+            .filter(|line| !is_unchanged(line))
             .any(|line| closes_issue(&line.prose))
     {
         problems.push(Problem::new(
@@ -171,9 +177,11 @@ pub fn check_body(
             let is_note = ["BREAKING CHANGE:", "BREAKING-CHANGE:"]
                 .iter()
                 .find(|start| line.prose.trim_start().starts_with(**start));
-            let Some(start) = is_note else { return false };
+            // Code in front of the note is in `text`, but not in `prose`.
+            let after = is_note.and_then(|start| Some(line.text.split_once(start)?.1));
+            let Some(after) = after else { return false };
             // The explanation follows on the same line or below it.
-            has_content(&line.text.trim_start()[start.len()..]) && written(line)
+            has_content(after) && written(line)
                 || document.lines[index + 1..]
                     .iter()
                     .take_while(|line| line.heading.is_none())
@@ -202,8 +210,10 @@ struct Document {
 struct Line {
     /// The heading level, from 1 to 6.
     heading: Option<u8>,
-    /// The heading is marked by a line of dashes or equals signs below it.
+    /// The heading is marked by a line of dashes below it.
     underlined: bool,
+    /// The heading that this line is under, or its own text for a heading.
+    section: String,
     text: String,
     /// The same text without code.
     prose: String,
@@ -266,7 +276,8 @@ impl Document {
                 Event::Start(Tag::Heading { level, .. }) => {
                     document.new_line();
                     document.line().heading = Some(level as u8);
-                    document.line().underlined = !markdown[range].starts_with('#');
+                    let source = markdown[range].trim_end();
+                    document.line().underlined = !source.starts_with('#') && source.ends_with('-');
                 }
                 Event::Start(Tag::CodeBlock(_)) => {
                     document.new_line();
@@ -328,6 +339,22 @@ impl Document {
             }
         }
         document
+    }
+
+    /// Notes the section of each line. `names` are the headings that the rules look for.
+    fn place_lines(&mut self, names: &[&String]) {
+        let mut section = String::new();
+        for line in &mut self.lines {
+            let name = simplify(&line.text);
+            // Text right above a line of dashes is a heading in Markdown, but rarely meant as one.
+            if line.underlined && !names.contains(&&name) {
+                line.heading = None;
+            }
+            if line.heading.is_some() {
+                section = name;
+            }
+            line.section.clone_from(&section);
+        }
     }
 
     fn line(&mut self) -> &mut Line {

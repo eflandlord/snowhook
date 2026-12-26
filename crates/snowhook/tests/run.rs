@@ -4,7 +4,6 @@ use std::fs;
 use std::io::Write;
 use std::process::Stdio;
 
-#[cfg(unix)]
 use common::Run;
 use common::{BIN, Repo, shell};
 
@@ -916,4 +915,191 @@ fn stopping_gives_every_process_time_to_finish_its_work() {
         .unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(1));
     assert_eq!(repo.read("file"), "saved\n");
+}
+
+/// Commits `text` as a.js at a time that is `minute` minutes after midnight.
+fn commit_at(repo: &Repo, minute: u32, args: &[&str]) {
+    let output = repo
+        .command("git", &repo.root)
+        .args(["commit", "-q", "--no-verify", "-m", "x"])
+        .args(args)
+        .env(
+            "GIT_COMMITTER_DATE",
+            format!("2030-01-01T00:{minute:02}:00Z"),
+        )
+        .output()
+        .unwrap();
+    Run::from(output).expect(0);
+}
+
+#[test]
+fn pre_push_checks_a_file_that_a_merge_kept() {
+    let repo = repo_with_remote(&shell("pre-push", "names", PRINT_FILES, "glob = \"*.js\""));
+    repo.write("a.js", "good");
+    repo.commit_all("add");
+    repo.git(&["push", "-q", "--no-verify", "origin", "main"]);
+    repo.git(&["switch", "-q", "-c", "side"]);
+    repo.write("a.js", "BAD");
+    commit_at(&repo, 1, &["-a"]);
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&["rm", "-q", "a.js"]);
+    commit_at(&repo, 2, &[]);
+    assert_ne!(repo.git_in(&repo.root, &["merge", "side"]).code, 0);
+    repo.git(&["add", "a.js"]);
+    commit_at(&repo, 3, &[]);
+    let run = repo.git_in(&repo.root, &["push", "origin", "main"]);
+    assert!(run.text.contains("[a.js]"), "{}", run.text);
+}
+
+#[test]
+fn pre_push_sees_the_first_commit_whatever_git_log_shows() {
+    let repo = Repo::with_config(&shell("pre-push", "names", PRINT_FILES, "glob = \"*.js\""));
+    let remote = repo.home.path().join("remote.git");
+    repo.git(&["init", "-q", "--bare", remote.to_str().unwrap()]);
+    repo.write("a.js", "x");
+    repo.commit_all("first");
+    repo.git(&["config", "log.showRoot", "false"]);
+    repo.snowhook(&["install"]).expect(0);
+    let run = repo.git_in(&repo.root, &["push", remote.to_str().unwrap(), "main"]);
+    assert!(run.text.contains("[a.js]"), "{}", run.text);
+}
+
+#[test]
+fn commands_in_a_worktree_cannot_change_the_repository_by_accident() {
+    let make_repo = "d=$(mktemp -d) && cd \"$d\" && git init -q && echo x > junk && git add junk \
+         && git commit -q -m \"TEST COMMIT\"";
+    for hook in ["pre-push", "pre-commit"] {
+        let repo = repo_with_remote(&shell(hook, "makes a repository", make_repo, ""));
+        let linked = repo.home.path().join("linked");
+        repo.git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
+        fs::write(linked.join("new.txt"), "x").unwrap();
+        repo.git_in(&linked, &["add", "new.txt"]).expect(0);
+        repo.git_in(&linked, &["commit", "-q", "-m", "mine"])
+            .expect(0);
+        repo.git_in(&linked, &["push", "-q", "origin", "linked"])
+            .expect(0);
+        let log = repo.git_in(&linked, &["log", "--format=%s"]).expect(0);
+        assert_eq!(log.trim(), "mine\nfirst", "{hook}");
+        assert_eq!(repo.git(&["config", "core.bare"]), "false", "{hook}");
+    }
+}
+
+#[test]
+fn staging_from_a_subfolder_works_in_a_worktree() {
+    let repo = repo_with_remote(&shell(
+        "pre-commit",
+        "formats",
+        "echo formatted > a.js; git add a.js",
+        "cwd = \"web\"\nstages_files = true",
+    ));
+    let linked = repo.home.path().join("linked");
+    repo.git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
+    fs::create_dir(linked.join("web")).unwrap();
+    fs::write(linked.join("web/a.js"), "x").unwrap();
+    repo.git_in(&linked, &["add", "-A"]).expect(0);
+    repo.git_in(&linked, &["commit", "-q", "-m", "x"]).expect(0);
+    let files = repo
+        .git_in(&linked, &["show", "--format=", "HEAD", "web/a.js"])
+        .expect(0);
+    assert!(files.contains("+formatted"), "{files}");
+    let left = repo.git_in(&linked, &["status", "--porcelain"]).expect(0);
+    assert_eq!(left, "");
+}
+
+#[test]
+fn a_folder_left_out_by_a_sparse_checkout_does_not_block() {
+    let repo = Repo::with_config(&shell("pre-commit", "web", "exit 1", "cwd = \"web\""));
+    repo.write("web/a.js", "x");
+    repo.write("api/a.rs", "x");
+    repo.commit_all("first");
+    repo.git(&["sparse-checkout", "set", "api"]);
+    repo.write("api/a.rs", "y");
+    repo.git(&["add", "-A"]);
+    let text = repo.snowhook(&["run", "pre-commit"]).expect(0);
+    assert!(text.contains("skip  web  no matching files"), "{text}");
+}
+
+#[test]
+fn the_warning_about_unstaged_edits_is_right_when_a_command_stages() {
+    let repo = Repo::with_config(&shell(
+        "pre-commit",
+        "adds",
+        "git add half.txt",
+        "stages_files = true",
+    ));
+    repo.write("half.txt", "one\n");
+    repo.git(&["add", "-A"]);
+    repo.write("half.txt", "one\ntwo\n");
+    let text = repo.snowhook(&["run", "pre-commit"]).expect(0);
+    assert!(text.contains("unstaged edits"), "{text}");
+    assert!(!text.contains("will not include them"), "{text}");
+    assert!(text.contains("may add them to the commit"), "{text}");
+}
+
+#[test]
+fn pushing_from_a_bare_repository_is_not_blocked() {
+    let repo = repo_with_remote(&shell("pre-push", "x", "exit 1", ""));
+    let bare = repo.home.path().join("bare.git");
+    let other = repo.home.path().join("other.git");
+    repo.git(&["clone", "-q", "--bare", ".", bare.to_str().unwrap()]);
+    repo.git(&["init", "-q", "--bare", other.to_str().unwrap()]);
+    fs::copy(
+        repo.root.join(".git/hooks/pre-push"),
+        bare.join("hooks/pre-push"),
+    )
+    .unwrap();
+    let text = repo
+        .git_in(&bare, &["push", other.to_str().unwrap(), "main"])
+        .expect(0);
+    assert!(text.contains("no working copy"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn commands_find_the_tools_of_the_project_first() {
+    for (folder, settings) in [
+        (".venv/bin", ""),
+        ("node_modules/.bin", "cwd = \"web\"\nshell = true"),
+        ("web/.venv/bin", "cwd = \"web\""),
+    ] {
+        let repo = Repo::with_config(&format!(
+            "[[hooks.pre-commit.commands]]\nname = \"t\"\nrun = \"mytool\"\n{settings}\n"
+        ));
+        for (place, text) in [("../bin", "global"), (folder, "of-the-project")] {
+            repo.write_script(
+                &format!("{place}/mytool"),
+                &format!("#!/bin/sh\necho {text}\n"),
+            );
+        }
+        repo.write("web/a.js", "x");
+        repo.git(&["add", "web/a.js"]);
+        let global = repo.home.path().join("bin");
+        let path = format!("{}:{}", global.display(), std::env::var("PATH").unwrap());
+        let mut command = repo.command(BIN, &repo.root);
+        command.args(["run", "pre-commit", "-v"]).env("PATH", path);
+        let text = Run::from(command.output().unwrap()).expect(0);
+        assert!(text.contains("of-the-project"), "{folder}: {text}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn links_are_not_passed_as_files() {
+    let names = PRINT_FILES.trim_end_matches("; false");
+    let repo = Repo::with_config(
+        &(shell("pre-commit", "names", names, "")
+            + &shell("pre-commit", "any", "echo ran", "glob = \"*.md\"")),
+    );
+    repo.write("a.md", "x");
+    std::os::unix::fs::symlink("a.md", repo.root.join("link.md")).unwrap();
+    repo.git(&["add", "a.md", "link.md"]);
+    let text = repo.snowhook(&["run", "pre-commit", "-v"]).expect(0);
+    assert!(
+        text.contains("[a.md]") && !text.contains("[link.md]"),
+        "{text}"
+    );
+    repo.git(&["rm", "-q", "--cached", "a.md"]);
+    let text = repo.snowhook(&["run", "pre-commit", "-v"]).expect(0);
+    assert!(text.contains("skip  names"), "{text}");
+    assert!(text.contains("\nran"), "{text}");
 }

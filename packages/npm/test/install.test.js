@@ -130,24 +130,28 @@ test("a missing platform package is explained", async () => {
   }
 });
 
-test("a signal reaches the program, and the launcher waits for it", { skip: windows }, async () => {
-  const { root, env } = await installed();
-  writeFileSync(
-    join(root, "snowhook.toml"),
-    `[[hooks.pre-commit.commands]]
+for (const signal of ["SIGINT", "SIGQUIT", "SIGHUP", "SIGTERM"]) {
+  test(`the launcher waits for the program after ${signal}`, { skip: windows }, async () => {
+    const { root, env } = await installed();
+    writeFileSync(
+      join(root, "snowhook.toml"),
+      `[[hooks.pre-commit.commands]]
 name = "slow"
 shell = true
 run = 'trap "sleep 0.5; echo saved > file; exit 1" TERM; echo > ready; sleep 30 & wait'
 `,
-  );
-  const launcher = join(root, "node_modules/snowhook/bin/snowhook.js");
-  const child = spawn(process.execPath, [launcher, "run", "pre-commit"], { cwd: root, env });
-  const deadline = Date.now() + 10_000;
-  while (!existsSync(join(root, "ready"))) {
-    assert.ok(Date.now() < deadline, "the command never started");
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  child.kill("SIGTERM");
-  assert.notEqual(await new Promise((resolve) => child.on("exit", resolve)), 0);
-  assert.equal(readFileSync(join(root, "file"), "utf8"), "saved\n");
-});
+    );
+    const launcher = join(root, "node_modules/snowhook/bin/snowhook.js");
+    const args = [launcher, "run", "pre-commit"];
+    // A terminal sends the signal to the whole group, which `detached` makes.
+    const child = spawn(process.execPath, args, { cwd: root, env, detached: true });
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(join(root, "ready"))) {
+      assert.ok(Date.now() < deadline, "the command never started");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    process.kill(signal === "SIGTERM" ? child.pid : -child.pid, signal);
+    assert.notEqual(await new Promise((resolve) => child.on("exit", resolve)), 0);
+    assert.equal(readFileSync(join(root, "file"), "utf8"), "saved\n");
+  });
+}

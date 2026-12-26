@@ -236,3 +236,38 @@ fn a_placeholder_after_a_closed_quote_is_fine() {
         Config::parse(&text, "snowhook.toml").unwrap();
     }
 }
+
+#[test]
+fn rejects_globs_that_can_never_match() {
+    for (glob, expected) in [
+        ("[]", "has no pattern"),
+        ("\"\"", "is empty"),
+        ("[\"*.js\", \" \"]", "is empty"),
+        ("\"./*.js\"", "must not start with `./`"),
+        ("\"/a.js\"", "must not start with `/`"),
+    ] {
+        let message = error(&command(&format!("run = \"x\"\nglob = {glob}")));
+        assert!(message.contains(expected), "{glob}\n{message}");
+        assert!(message.contains("snowhook.toml:4:"), "{glob}\n{message}");
+    }
+    let message = error(&command("run = \"x\"\nexclude = \"./dist/**\""));
+    assert!(message.contains("must not start with `./`"), "{message}");
+    Config::parse(&command("run = \"x\"\nexclude = []"), "snowhook.toml").unwrap();
+}
+
+#[test]
+fn rejects_message_rules_that_no_message_can_follow() {
+    for (rule, expected) in [
+        ("types = []", "at least one type"),
+        (
+            "types = [\"feat\", \"bug fix\"]",
+            "`bug fix` cannot be a type",
+        ),
+        ("types = [\"\"]", "`` cannot be a type"),
+        ("max_length = 0", "at least 1"),
+    ] {
+        let message = error(&format!("[messages]\n{rule}\n"));
+        assert!(message.contains(expected), "{rule}\n{message}");
+        assert!(message.contains("snowhook.toml:2:"), "{rule}\n{message}");
+    }
+}

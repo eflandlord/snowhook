@@ -16,7 +16,7 @@ export interface Config {
     "applypatch-msg"?: Hook;
     "pre-applypatch"?: Hook;
     "post-applypatch"?: Hook;
-    "pre-commit"?: Hook;
+    "pre-commit"?: PreCommitHook;
     "pre-merge-commit"?: Hook;
     "prepare-commit-msg"?: Hook;
     "commit-msg"?: Hook;
@@ -35,8 +35,10 @@ export interface Config {
   messages?: {
     /**
      * The types that are allowed
+     *
+     * @minItems 1
      */
-    types?: string[];
+    types?: [string, ...string[]];
     /**
      * The scopes that are allowed. Empty means any scope
      */
@@ -115,7 +117,49 @@ export interface Command {
   /**
    * Run only when one of these files changed
    */
-  glob?: string | string[];
+  glob?: string | [string, ...string[]];
+  /**
+   * Files to leave out
+   */
+  exclude?: string | string[];
+  /**
+   * The folder to run in, relative to the repository. Globs and file names are then relative to it too
+   */
+  cwd?: string;
+  /**
+   * Extra environment variables
+   */
+  env?: {
+    [k: string]: string;
+  };
+  /**
+   * Whether to run the line with `sh`, for pipes and variables
+   */
+  shell?: boolean;
+}
+export interface PreCommitHook {
+  /**
+   * Whether to run the commands at the same time. Otherwise they run in order and stop at the first failure
+   */
+  parallel?: boolean;
+  /**
+   * The commands to run
+   */
+  commands?: PreCommitCommand[];
+}
+export interface PreCommitCommand {
+  /**
+   * The name shown in the summary
+   */
+  name: string;
+  /**
+   * The program and its arguments. `{staged_files}` becomes the files this hook is about, and `{hook_args}` the arguments Git gives the hook
+   */
+  run: string;
+  /**
+   * Run only when one of these files changed
+   */
+  glob?: string | [string, ...string[]];
   /**
    * Files to leave out
    */

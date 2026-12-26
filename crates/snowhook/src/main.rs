@@ -9,9 +9,9 @@ use anstream::{eprintln, println};
 use clap::builder::PossibleValuesParser;
 use clap::{Parser, Subcommand};
 use snowhook_core::config::{Config, HookName};
-use snowhook_core::git::Repo;
+use snowhook_core::git::{self, Comments, Repo};
 use snowhook_core::install::{Action, Plan, is_ci, uninstall};
-use snowhook_core::messages::check_commit;
+use snowhook_core::messages::{above_scissors, check_commit};
 use snowhook_core::runner::Run;
 use snowhook_core::{Error, Result};
 
@@ -120,8 +120,13 @@ fn current_dir() -> Result<PathBuf> {
 }
 
 fn require_repo() -> Result<Repo> {
-    Repo::discover(&current_dir()?)?
-        .ok_or_else(|| Error::new("this is not a Git repository. Run `git init` first"))
+    Repo::discover(&current_dir()?)?.ok_or_else(|| {
+        Error::new(if git::is_installed() {
+            "this is not a Git repository. Run `git init` first"
+        } else {
+            "Git is not installed, or not on your PATH"
+        })
+    })
 }
 
 fn install(force: bool) -> Result<bool> {
@@ -222,6 +227,9 @@ fn report(hook: HookName, action: &Action) {
         Action::Kept => {
             println!("{hook}: kept your existing hook, so Snowhook does not run for it")
         }
+        Action::NotInConfig => println!(
+            "{hook}: not in snowhook.toml here, but kept for branches that have it. `snowhook uninstall` removes every hook"
+        ),
         Action::Removed => println!("{hook}: removed"),
         Action::EditsSaved(copy) => {
             println!("{hook}: removed. It had been edited, so a copy was saved as {copy}")
@@ -253,11 +261,21 @@ fn commit_msg(file: &Path, from_hook: bool, for_github: bool) -> Result<bool> {
     if from_hook && repo.as_ref().is_some_and(Repo::is_merging) {
         return Ok(true);
     }
-    let text = read_text(file)?;
+    let mut text = read_text(file)?;
     let comment = match &repo {
         _ if for_github => None,
-        Some(repo) if from_hook && repo.keeps_comments() => None,
-        Some(repo) => Some(repo.comment_prefix()),
+        Some(repo) => {
+            let prefix = repo.comment_prefix();
+            let comments = if from_hook {
+                repo.comments()
+            } else {
+                Comments::Removed
+            };
+            if comments == Comments::KeptAboveScissors {
+                text = above_scissors(&text, &prefix).to_owned();
+            }
+            (comments == Comments::Removed).then_some(prefix)
+        }
         None => Some("#".into()),
     };
     let checked = check_commit(&text, &messages.unwrap_or_default(), comment.as_deref());
@@ -306,7 +324,15 @@ fn load_config(repo: Option<&Repo>) -> Result<Option<Config>> {
 fn run(hook: &str, all_files: bool, verbose: bool, args: &[OsString]) -> Result<bool> {
     let name =
         HookName::from_name(hook).ok_or_else(|| Error::new(format!("unknown hook `{hook}`")))?;
-    let repo = require_repo()?;
+    let dir = current_dir()?;
+    let repo = match Repo::discover(&dir) {
+        Ok(Some(repo)) => repo,
+        _ if Repo::is_without_files(&dir) => {
+            eprintln!("snowhook: this repository has no working copy here, so {name} was skipped.");
+            return Ok(true);
+        }
+        _ => require_repo()?,
+    };
     let Some(config) = Config::load(&repo.root)? else {
         eprintln!("snowhook: there is no snowhook.toml here, so {name} was skipped.");
         return Ok(true);
@@ -317,6 +343,9 @@ fn run(hook: &str, all_files: bool, verbose: bool, args: &[OsString]) -> Result<
         .filter(|hook| !hook.commands.is_empty())
     else {
         eprintln!("snowhook: snowhook.toml has no commands for {name}, so it was skipped.");
+        if name == HookName::CommitMsg && config.messages.is_some() {
+            eprintln!("To check a message, run `snowhook commit-msg <file>`.");
+        }
         return Ok(true);
     };
     let interrupted = listen_for_stop()

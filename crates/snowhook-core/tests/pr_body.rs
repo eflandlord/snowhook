@@ -438,3 +438,34 @@ fn issue_lists_count_and_html_code_does_not() {
         assert_eq!(check(body, &rules, "", false), ["missing-issue"], "{body}");
     }
 }
+
+#[test]
+fn code_in_front_of_a_breaking_change_note_does_not_matter() {
+    let rules = PrBody {
+        enabled: true,
+        require_breaking_details: true,
+        ..PrBody::default()
+    };
+    let body = "`日本語関数名` BREAKING CHANGE: renamed";
+    assert_eq!(check(body, &rules, "", true), [""; 0]);
+    let body = "`Config` BREAKING CHANGE: ";
+    assert_eq!(check(body, &rules, "", true), ["missing-breaking-details"]);
+}
+
+#[test]
+fn a_heading_underlined_with_equals_signs_is_not_content() {
+    let rules = sections(&["Summary"]);
+    let body = "## Summary\n\nTesting\n=======\n";
+    assert_eq!(check(body, &rules, "", false), ["empty-section"]);
+}
+
+#[test]
+fn template_text_counts_only_in_its_own_section() {
+    let rules = sections(&["Testing"]);
+    let template = "## Testing\n\nHow did you test it?\n\n## Breaking changes\n\nNone\n";
+    let body = "## Testing\n\nNone\n\n## Breaking changes\n\nNone\n";
+    assert_eq!(check(body, &rules, template, false), [""; 0]);
+    // Without its heading, the text of that section is still only template text.
+    let body = "## Testing\n\nHow did you test it?\n\nNone\n";
+    assert_eq!(check(body, &rules, template, false), ["empty-section"]);
+}

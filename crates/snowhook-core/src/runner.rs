@@ -32,7 +32,11 @@ pub struct Run<'a> {
 
 pub enum Event<'a> {
     /// These staged files also have edits that are not staged.
-    PartlyStaged(&'a [PathBuf]),
+    PartlyStaged {
+        files: &'a [PathBuf],
+        /// A command that will run is allowed to stage files.
+        may_be_added: bool,
+    },
     Started(&'a str),
     Finished(&'a Outcome),
 }
@@ -85,6 +89,8 @@ struct Job<'a> {
     dir: PathBuf,
     /// `None` when the command has nothing to do.
     files: Option<Vec<OsString>>,
+    /// Variables from Git that the command does not get.
+    cleared: Vec<&'static str>,
 }
 
 /// Notices what pre-commit commands do to tracked files and to what is staged.
@@ -156,7 +162,10 @@ impl Run<'_> {
                 .filter(|path| unstaged.contains(path))
                 .collect();
             if !partly.is_empty() {
-                on_event(Event::PartlyStaged(&partly));
+                on_event(Event::PartlyStaged {
+                    files: &partly,
+                    may_be_added: may_stage(&jobs),
+                });
             }
         }
 
@@ -165,11 +174,7 @@ impl Run<'_> {
         let (changed_files, staged_files) = match watch {
             Some(mut watch) => {
                 // Commands that run at the same time cannot be told apart.
-                let may_stage = self.hook.parallel
-                    && jobs
-                        .iter()
-                        .any(|job| job.files.is_some() && job.command.stages_files);
-                watch.look(self.repo, may_stage)?;
+                watch.look(self.repo, self.hook.parallel && may_stage(&jobs))?;
                 (watch.changed_files, watch.staged_files)
             }
             None => Default::default(),
@@ -190,14 +195,21 @@ impl Run<'_> {
     fn jobs(&self) -> Result<Vec<Job<'_>>> {
         let mut changes: Option<Vec<Change>> = None;
         let mut jobs = Vec::new();
+        let cleared = self.repo.variables_to_clear();
         for command in &self.hook.commands {
-            let dir = self.repo.root.join(command.cwd.as_deref().unwrap_or(""));
-            if !dir.is_dir() {
-                return Err(Error::new(format!(
+            let base = Path::new(command.cwd.as_deref().unwrap_or(""));
+            let dir = self.repo.root.join(base);
+            let has_dir = dir.is_dir();
+            let no_folder = || {
+                Error::new(format!(
                     "the `cwd` of command `{}` is not a folder: {}",
                     command.name,
                     dir.display()
-                )));
+                ))
+            };
+            // A sparse checkout leaves out folders that Git does know.
+            if !has_dir && !self.repo.tracks_folder(base) {
+                return Err(no_folder());
             }
             let uses_files = command.run.uses_staged_files();
             let files = if uses_files || command.files.has_glob() || command.cwd.is_some() {
@@ -208,7 +220,6 @@ impl Run<'_> {
                         self.repo.hook_files(self.name, self.args, self.stdin)?
                     });
                 }
-                let base = Path::new(command.cwd.as_deref().unwrap_or(""));
                 let relevant = changes
                     .iter()
                     .flatten()
@@ -216,10 +227,7 @@ impl Run<'_> {
                     .filter(|(_, path)| command.files.matches(path));
                 if uses_files {
                     let files: Vec<_> = relevant
-                        .filter(|(change, _)| {
-                            !change.deleted
-                                && self.repo.root.join(&change.path).symlink_metadata().is_ok()
-                        })
+                        .filter(|(change, _)| !change.deleted && self.is_file(&change.path))
                         .map(|(_, path)| as_argument(path))
                         .collect();
                     (!files.is_empty()).then_some(files)
@@ -229,13 +237,23 @@ impl Run<'_> {
             } else {
                 Some(Vec::new())
             };
+            if !has_dir && files.is_some() && !self.all_files {
+                return Err(no_folder());
+            }
             jobs.push(Job {
                 command,
+                files: files.filter(|_| has_dir),
                 dir,
-                files,
+                cleared: cleared.clone(),
             });
         }
         Ok(jobs)
+    }
+
+    /// Links are left out, because they have no content of their own. Some tools refuse them.
+    fn is_file(&self, path: &Path) -> bool {
+        let file = self.repo.root.join(path).symlink_metadata();
+        file.is_ok_and(|file| !file.is_symlink())
     }
 
     fn run_jobs(
@@ -364,7 +382,14 @@ impl Run<'_> {
                     process.args(arguments);
                 }
             }
-            process.current_dir(&job.dir).envs(&job.command.env);
+            for name in &job.cleared {
+                process.env_remove(name);
+            }
+            process.current_dir(&job.dir);
+            if let (Some(path), _) = search_path(self.repo, job.command) {
+                process.env("PATH", path);
+            }
+            process.envs(&job.command.env);
             if program.is_shell {
                 for (index, argument) in self.args.iter().enumerate() {
                     process.env(hook_arg_variable(index + 1), argument);
@@ -621,6 +646,11 @@ fn file_with(bytes: &[u8]) -> io::Result<File> {
     Ok(file)
 }
 
+fn may_stage(jobs: &[Job]) -> bool {
+    jobs.iter()
+        .any(|job| job.files.is_some() && job.command.stages_files)
+}
+
 /// Programs read `-x` as an option, and some read `@x` as a list of arguments. `./-x` is safe.
 fn as_argument(path: &Path) -> OsString {
     if matches!(
@@ -663,11 +693,29 @@ fn batches(files: &[OsString], limit: usize) -> Vec<&[OsString]> {
     batches
 }
 
-/// The PATH a command gets, and the folder it runs in.
+/// Where package managers put the tools of a project.
+const TOOLS: [&str; 3] = ["node_modules/.bin", ".venv/bin", ".venv/Scripts"];
+
+/// The PATH a command gets, and the folder it runs in. The project's own tools come first, from
+/// the nearest folder up to the root.
 fn search_path(repo: &Repo, command: &Command) -> (Option<OsString>, PathBuf) {
-    let own = command.env.get("PATH").map(OsString::from);
-    let dir = repo.root.join(command.cwd.as_deref().unwrap_or(""));
-    (own.or_else(|| std::env::var_os("PATH")), dir)
+    let cwd = Path::new(command.cwd.as_deref().unwrap_or(""));
+    let dir = repo.root.join(cwd);
+    if let Some(own) = command.env.get("PATH") {
+        return (Some(own.into()), dir);
+    }
+    let path = std::env::var_os("PATH");
+    let mut folders: Vec<_> = cwd
+        .ancestors()
+        .flat_map(|folder| TOOLS.map(|tools| repo.root.join(folder).join(tools)))
+        .filter(|folder| folder.is_dir())
+        .collect();
+    if folders.is_empty() {
+        return (path, dir);
+    }
+    folders.extend(path.iter().flat_map(std::env::split_paths));
+    // This fails when a folder has the character that separates them.
+    (std::env::join_paths(folders).ok().or(path), dir)
 }
 
 fn find_program(

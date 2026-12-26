@@ -580,3 +580,90 @@ fn a_failed_write_leaves_everything_as_it_was() {
     assert_eq!(repo.read(".husky/pre-commit"), script);
     assert_eq!(repo.read("package.json"), before);
 }
+
+#[test]
+fn a_check_on_the_line_that_loads_husky_is_kept() {
+    for rest in ["; echo mine-ran; exit 1", " && echo mine-ran && exit 1"] {
+        let repo = with_husky_8();
+        repo.write_script(
+            ".husky/pre-commit",
+            &format!("#!/bin/sh\n. \"$(dirname \"$0\")/_/husky.sh\"{rest}\n"),
+        );
+        move_and_expect_the_script_to_run(&repo);
+        assert!(!repo.read(".husky/pre-commit").contains("husky.sh"));
+    }
+    let repo = with_husky_8();
+    let script = "#!/bin/sh\n. ./.husky/_/husky.sh | cat; true\n";
+    repo.write_script(".husky/pre-commit", script);
+    let text = repo.snowhook(&["migrate", "--write"]).expect(0);
+    assert_eq!(repo.read(".husky/pre-commit"), script);
+    assert!(text.contains("line 2 of .husky/pre-commit"), "{text}");
+}
+
+#[test]
+fn what_is_left_of_husky_in_a_changed_script_is_named() {
+    let repo = with_husky_8();
+    repo.write(
+        "package.json",
+        &PACKAGE.replace(
+            "\"husky\"\n",
+            "\"husky install && husky set .husky/pre-commit 'npm test'\"\n",
+        ),
+    );
+    repo.write_script(".husky/pre-commit", "npm test\n");
+    let text = repo.snowhook(&["migrate", "--write"]).expect(0);
+    assert!(
+        text.contains("Note: the script `prepare` in package.json still mentions Husky"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_hook_that_snowhook_does_not_have_is_named() {
+    let repo = with_husky_8();
+    repo.write_script(".husky/pre-commit", "npm test\n");
+    repo.write_script(".husky/reference-transaction", "true\n");
+    let text = repo.snowhook(&["migrate"]).expect(0);
+    assert!(text.contains(".husky/reference-transaction"), "{text}");
+}
+
+#[test]
+fn a_project_without_node_modules_is_told_how_hooks_find_the_program() {
+    let repo = with_husky_9();
+    repo.write(".husky/pre-commit", "npm test\n");
+    repo.write("yarn.lock", "");
+    repo.write(".pnp.cjs", "");
+    let text = repo.snowhook(&["migrate"]).expect(0);
+    assert!(text.contains("nodeLinker"), "{text}");
+}
+
+#[test]
+fn the_steps_for_both_tools_work() {
+    let repo = with_husky_9();
+    repo.write(".husky/pre-commit", "npm test\n");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"x\"\nedition = \"2021\"\n\n[dev-dependencies]\ncargo-husky = \"1\"\n",
+    );
+    repo.write("src/lib.rs", "");
+    repo.write_script(".git/hooks/pre-push", "#!/bin/sh\n# set by cargo-husky\n");
+    let text = repo.snowhook(&["migrate", "--write"]).expect(0);
+    assert!(text.contains("npx snowhook install --force`"), "{text}");
+    repo.snowhook(&["install"]).expect(2);
+    repo.snowhook(&["install", "--force"]).expect(0);
+}
+
+#[test]
+fn keeping_an_old_hook_keeps_husky_too() {
+    let repo = with_husky_9();
+    repo.write(".husky/pre-commit", BLOCKS);
+    repo.snowhook(&["migrate", "--write"]).expect(0);
+    repo.write_script(".git/hooks/pre-commit", common::OWN_HOOK);
+    let found = snowhook_core::git::Repo::discover_by_folder(&repo.root)
+        .unwrap()
+        .unwrap();
+    let plan = snowhook_core::install::Plan::new(&found, &config(&repo), &repo.root).unwrap();
+    let error = plan.apply(|_| false).unwrap_err().to_string();
+    assert!(error.contains("Nothing was changed"), "{error}");
+    assert_eq!(hooks_path(&repo), ".husky/_");
+}

@@ -42,7 +42,21 @@ pub(crate) fn folder(repo: &Repo, hooks_path: &str) -> Option<PathBuf> {
     (given.ends_with(".husky/_") || has("husky.sh") || has("h")).then(|| folder.to_owned())
 }
 
-pub(super) fn read(repo: &Repo) -> Result<Found> {
+/// Git has these hooks too, and Snowhook does not. Husky 5 to 8 lets Git run them.
+pub(crate) const OTHER_HOOKS: [&str; 9] = [
+    "fsmonitor-watchman",
+    "post-index-change",
+    "post-receive",
+    "post-update",
+    "pre-receive",
+    "proc-receive",
+    "push-to-checkout",
+    "reference-transaction",
+    "update",
+];
+
+/// `replaces_hooks` says that hooks of another tool are in the way of `snowhook install`.
+pub(super) fn read(repo: &Repo, replaces_hooks: bool) -> Result<Found> {
     let mut found = Found::default();
     let packages = packages(repo)?;
     let mut scripts_seen = BTreeSet::new();
@@ -66,8 +80,27 @@ pub(super) fn read(repo: &Repo) -> Result<Found> {
                     carry_script(repo, &path, *hook, major, &commands, &mut found)?;
                 }
             }
+            let others = OTHER_HOOKS.iter().map(|hook| hooks.join(hook));
+            for path in others.filter(|_| major.is_some_and(|major| major < 9)) {
+                let is_run =
+                    repo.root.join(&path).is_file() && is_executable(&repo.root.join(&path));
+                if is_run && scripts_seen.insert(path.clone()) {
+                    found.notes.push(format!(
+                        "{} was left out and stops running, because Snowhook does not have that hook",
+                        shown(&path)
+                    ));
+                }
+            }
         }
-        found.steps.push(install_step(repo, folder));
+        found.steps.push(install_step(repo, folder, replaces_hooks));
+        let has_pnp = |folder: &Path| repo.root.join(folder).join(".pnp.cjs").is_file();
+        if has_pnp(folder) || has_pnp(Path::new("")) {
+            found.notes.push(
+                "this project uses Yarn Plug'n'Play, which makes no node_modules folder, so the hooks cannot find Snowhook there. \
+                 Put `nodeLinker: node-modules` in .yarnrc.yml, or have everyone install Snowhook on their computer"
+                    .into(),
+            );
+        }
     }
     if found.steps.is_empty() {
         return Ok(found);
@@ -214,15 +247,38 @@ fn carry_script(
             .push(format!("{name} is not executable, so it was left out"));
         return Ok(());
     }
-    let loads_husky: Vec<_> = text
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| is_husky_line(line))
-        .map(|(index, _)| index + 1)
-        .collect();
+    let mut loads_husky = false;
+    let mut changes = Vec::new();
+    let mut new_text = String::new();
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        let number = index + 1;
+        let Some(load) = HuskyLine::parse(line) else {
+            new_text.push_str(line);
+            continue;
+        };
+        loads_husky = true;
+        match load {
+            HuskyLine::Only => changes.push(format!(
+                "{name}:{number}: remove the line that loads husky.sh, a file that only Husky creates"
+            )),
+            HuskyLine::Before(rest) => {
+                changes.push(format!(
+                    "{name}:{number}: remove the part that loads husky.sh, a file that only Husky creates"
+                ));
+                new_text.push_str(rest);
+            }
+            HuskyLine::Unclear => {
+                found.notes.push(format!(
+                    "line {number} of {name} still loads husky.sh, a file that only Husky creates. \
+                     Take that out by hand, because Snowhook cannot edit that line"
+                ));
+                new_text.push_str(line);
+            }
+        }
+    }
     let quoted = shlex::try_quote(&name)
         .map_err(|error| Error::new(format!("cannot use the file name {name:?}: {error}")))?;
-    let run = if is_old && loads_husky.is_empty() {
+    let run = if is_old && !loads_husky {
         format!("./{quoted} {{hook_args}}")
     } else {
         // This is how Husky starts them.
@@ -241,30 +297,43 @@ fn carry_script(
              Take that part out of the hook"
         ));
     }
-    if !loads_husky.is_empty() {
+    if !changes.is_empty() {
         found.edits.push(Edit {
             path: path.to_owned(),
-            changes: loads_husky
-                .iter()
-                .map(|line| {
-                    format!(
-                        "{name}:{line}: remove the line that loads husky.sh, a file that only Husky creates"
-                    )
-                })
-                .collect(),
-            text: text
-                .split_inclusive('\n')
-                .filter(|line| !is_husky_line(line))
-                .collect(),
+            changes,
+            text: new_text,
         });
     }
     Ok(())
 }
 
-/// `. "$(dirname -- "$0")/_/husky.sh"`
-fn is_husky_line(line: &str) -> bool {
-    let line = line.trim();
-    (line.starts_with(". ") || line.starts_with("source ")) && line.contains("_/husky.sh")
+/// A line that loads husky.sh, such as `. "$(dirname -- "$0")/_/husky.sh"`.
+enum HuskyLine<'a> {
+    /// It does nothing else.
+    Only,
+    /// This comes after it, on the same line.
+    Before(&'a str),
+    /// It cannot be taken out safely.
+    Unclear,
+}
+
+impl<'a> HuskyLine<'a> {
+    fn parse(line: &'a str) -> Option<Self> {
+        const FILE: &str = "_/husky.sh";
+        let start = line.trim_start();
+        let end = start.find(FILE).filter(|_| !start.starts_with('#'))? + FILE.len();
+        if !start.starts_with(". ") && !start.starts_with("source ") {
+            return Some(HuskyLine::Unclear);
+        }
+        let rest = start[end..].trim_start_matches(['"', '\'']).trim_start();
+        let after = rest.strip_prefix("&&").or_else(|| rest.strip_prefix(';'));
+        Some(match after.map(str::trim_start) {
+            _ if rest.is_empty() || rest.starts_with('#') => HuskyLine::Only,
+            Some("") => HuskyLine::Only,
+            Some(after) => HuskyLine::Before(after),
+            None => HuskyLine::Unclear,
+        })
+    }
 }
 
 /// Whether a script seems to change what is staged. These tools do it on purpose. Scripts often
@@ -313,7 +382,7 @@ fn startup_files() -> Vec<PathBuf> {
     .collect()
 }
 
-fn install_step(repo: &Repo, folder: &Path) -> String {
+fn install_step(repo: &Repo, folder: &Path, replaces_hooks: bool) -> String {
     let has = |name: &str| {
         [folder, Path::new("")]
             .iter()
@@ -337,7 +406,12 @@ fn install_step(repo: &Repo, folder: &Path) -> String {
     } else {
         format!(" in {}", shown(folder))
     };
-    format!("Run `{add}`{place}, then `{run} snowhook install`.")
+    let force = if replaces_hooks {
+        " --force`. It backs up the hooks from cargo-husky"
+    } else {
+        "`"
+    };
+    format!("Run `{add}`{place}, then `{run} snowhook install{force}.")
 }
 
 /// Takes one entry for Husky out of a list of dependencies, and the list if it is then empty.
@@ -386,6 +460,13 @@ fn edit_package(package: &Package) -> Result<(Edit, Vec<String>)> {
                     "{path}: change the script `{name}` to `{}`",
                     change.script
                 ));
+                let mut words = change.script.split_whitespace();
+                if words.any(|word| word == PACKAGE || word.ends_with("/husky")) {
+                    leftovers.push(format!(
+                        "the script `{name}` in {path} still mentions Husky: `{}`. Take that part out",
+                        change.script
+                    ));
+                }
             }
         } else if script.contains(PACKAGE) {
             leftovers.push(format!(
@@ -459,7 +540,12 @@ fn without_husky(script: &str) -> Option<Change> {
     };
     if at > 0 && parts[at].0 == "&&" && goes_up(&parts[at - 1].1) {
         parts[at].0 = parts[at - 1].0;
-        parts.remove(at - 1);
+        let (_, up) = parts.remove(at - 1);
+        // What follows still needs that folder. A part after `||` only runs when something failed.
+        let next = (at..parts.len()).find(|index| parts[*index].0 != "||");
+        if let Some(next) = next {
+            parts.insert(next, (parts[next].0, up));
+        }
     }
     let mut script = String::new();
     for (separator, part) in parts {
@@ -532,7 +618,15 @@ mod tests {
             ("cd .. && husky install web/.husky", "snowhook install"),
             (
                 "cd ../.. && husky a/b/.husky && tsc",
-                "snowhook install && tsc",
+                "snowhook install && cd ../.. && tsc",
+            ),
+            (
+                "cd .. && husky web/.husky || true",
+                "snowhook install || true",
+            ),
+            (
+                "cd .. && husky web/.husky || true; node gen.js && cd web",
+                "snowhook install || true; cd ..; node gen.js && cd web",
             ),
             ("cd web && husky", "cd web && snowhook install"),
             (

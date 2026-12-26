@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use snowhook_core::config::Config;
+use snowhook_core::config::{Config, Messages};
 
 const PAGES: [&str; 5] = [
     "README.md",
@@ -46,4 +46,34 @@ fn examples_use_the_current_version() {
         );
         assert!(text.contains(current));
     }
+}
+
+#[test]
+fn versions_in_the_repository_agree() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |page: &str| fs::read_to_string(root.join(page)).unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    let (minor, _) = version.rsplit_once('.').unwrap();
+    let auto = read("crates/snowhook-auto/README.md");
+    assert!(auto.contains(&format!("snowhook-auto = \"{minor}\"")));
+    for manifest in [
+        "crates/snowhook/Cargo.toml",
+        "crates/snowhook-auto/Cargo.toml",
+    ] {
+        let line = format!("version = \"{version}\"");
+        assert!(read(manifest).contains(&line), "{manifest}");
+    }
+}
+
+#[test]
+fn the_schema_has_the_defaults_of_the_program() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let schema = fs::read_to_string(root.join("packages/npm/snowhook/schema.json")).unwrap();
+    let schema: serde_json::Value = serde_json::from_str(&schema).unwrap();
+    let default = |key: &str| &schema["properties"]["messages"]["properties"][key]["default"];
+    let rules = Messages::default();
+    assert_eq!(*default("types"), serde_json::json!(rules.types));
+    assert_eq!(*default("max_length"), rules.max_length);
+    let docs = fs::read_to_string(root.join("docs/configuration.md")).unwrap();
+    assert!(docs.contains(&format!("| `max_length` | `{}` |", rules.max_length)));
 }
