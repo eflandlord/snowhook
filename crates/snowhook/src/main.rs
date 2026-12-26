@@ -327,7 +327,7 @@ fn run(hook: &str, all_files: bool, verbose: bool, args: &[OsString]) -> Result<
     let dir = current_dir()?;
     let repo = match Repo::discover(&dir) {
         Ok(Some(repo)) => repo,
-        _ if Repo::is_without_files(&dir) => {
+        _ if Repo::is_bare(&dir) => {
             eprintln!("snowhook: this repository has no working copy here, so {name} was skipped.");
             return Ok(true);
         }
@@ -342,8 +342,13 @@ fn run(hook: &str, all_files: bool, verbose: bool, args: &[OsString]) -> Result<
         .get(&name)
         .filter(|hook| !hook.commands.is_empty())
     else {
+        let checks_message = name == HookName::CommitMsg && config.messages.is_some();
+        // Git sets this for its hooks. The hook has already checked the message then.
+        if checks_message && std::env::var_os("GIT_INDEX_FILE").is_some() {
+            return Ok(true);
+        }
         eprintln!("snowhook: snowhook.toml has no commands for {name}, so it was skipped.");
-        if name == HookName::CommitMsg && config.messages.is_some() {
+        if checks_message {
             eprintln!("To check a message, run `snowhook commit-msg <file>`.");
         }
         return Ok(true);

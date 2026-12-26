@@ -1103,3 +1103,79 @@ fn links_are_not_passed_as_files() {
     assert!(text.contains("skip  names"), "{text}");
     assert!(text.contains("\nran"), "{text}");
 }
+
+#[test]
+fn pre_push_leaves_out_a_file_that_git_no_longer_has() {
+    let repo = repo_with_remote(&shell(
+        "pre-push",
+        "names",
+        PRINT_FILES,
+        "glob = \"*.json\"",
+    ));
+    repo.write("local.json", "{}");
+    repo.commit_all("add");
+    repo.git(&["rm", "-q", "--cached", "local.json"]);
+    repo.write(".gitignore", "local.json\n");
+    repo.commit_all("ignore");
+    let text = repo
+        .git_in(&repo.root, &["push", "origin", "main"])
+        .expect(0);
+    assert!(text.contains("skip  names"), "{text}");
+}
+
+#[test]
+fn pushing_from_the_git_folder_does_not_skip_the_check() {
+    let repo = repo_with_remote(&shell("pre-push", "x", "exit 1", ""));
+    let run = repo.git_in(&repo.root.join(".git"), &["push", "origin", "main:other"]);
+    assert_ne!(run.code, 0, "{}", run.text);
+}
+
+#[test]
+fn a_command_in_a_worktree_sees_the_index_of_someones_script() {
+    let repo = repo_with_remote(&shell(
+        "pre-commit",
+        "names",
+        "echo \"staged: $(git diff --cached --name-only)\"; false",
+        "",
+    ));
+    let linked = repo.home.path().join("linked");
+    repo.git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
+    let index = repo.home.path().join("other/index");
+    fs::create_dir(index.parent().unwrap()).unwrap();
+    fs::write(linked.join("z"), "z").unwrap();
+    let git = |args: &[&str]| {
+        let mut command = repo.command("git", &linked);
+        let output = command.args(args).env("GIT_INDEX_FILE", &index).output();
+        Run::from(output.unwrap())
+    };
+    git(&["read-tree", "HEAD"]).expect(0);
+    git(&["add", "z"]).expect(0);
+    let run = git(&["commit", "-m", "z"]);
+    assert!(run.text.contains("staged: z"), "{}", run.text);
+}
+
+#[test]
+fn changes_in_a_folder_that_is_not_checked_out_say_how_to_get_it() {
+    let repo = Repo::with_config(&shell("pre-commit", "web", "true", "cwd = \"web\""));
+    repo.write("web/a.js", "x");
+    repo.write("api/a.rs", "x");
+    repo.commit_all("first");
+    repo.write("web/a.js", "y");
+    repo.commit_all("second");
+    repo.git(&["sparse-checkout", "set", "api"]);
+    repo.git(&["revert", "--no-commit", "HEAD"]);
+    let _ = fs::remove_dir_all(repo.root.join("web"));
+    let text = repo.snowhook(&["run", "pre-commit"]).expect(2);
+    assert!(text.contains("git sparse-checkout add web"), "{text}");
+}
+
+#[test]
+fn a_cwd_that_is_a_file_is_an_error() {
+    let repo = Repo::with_config(&shell("pre-commit", "x", "true", "cwd = \"web\""));
+    repo.write("web", "x");
+    repo.commit_all("first");
+    let text = repo.snowhook(&["run", "pre-commit"]).expect(2);
+    assert!(text.contains("is not a folder"), "{text}");
+    repo.snowhook(&["install"]).expect(0);
+    repo.snowhook(&["doctor"]).expect(1);
+}

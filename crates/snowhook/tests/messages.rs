@@ -456,3 +456,17 @@ fn running_the_commit_msg_hook_by_hand_points_to_the_message_check() {
         .expect(0);
     assert!(text.contains("snowhook commit-msg <file>"), "{text}");
 }
+
+#[test]
+fn a_checked_message_is_not_called_skipped() {
+    let repo = Repo::with_config(&format!(
+        "{MESSAGES}\n{}",
+        common::shell("commit-msg", "x", "true", "")
+    ));
+    repo.snowhook(&["install"]).expect(0);
+    repo.write("snowhook.toml", MESSAGES);
+    repo.snowhook(&["install"]).expect(0);
+    let text = commit(&repo, "feat: a").expect(0);
+    assert!(!text.contains("skipped"), "{text}");
+    commit(&repo, "bad").expect(1);
+}

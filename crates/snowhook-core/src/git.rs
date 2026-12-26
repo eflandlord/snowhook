@@ -73,6 +73,9 @@ impl Repo {
 
     /// Whether the index has a file in this folder.
     pub fn tracks_folder(&self, folder: &Path) -> bool {
+        // The slash at the end makes sure that a file with this name does not count.
+        let mut folder = folder.as_os_str().to_owned();
+        folder.push("/");
         self.git([
             OsStr::new("--literal-pathspecs"),
             OsStr::new("ls-files"),
@@ -82,12 +85,12 @@ impl Repo {
         .is_ok_and(|files| !files.is_empty())
     }
 
-    /// Whether `dir` is in a repository but has no files of it, as in a bare repository.
-    pub fn is_without_files(dir: &Path) -> bool {
+    /// Whether `dir` is in a bare repository, which has no files on disk.
+    pub fn is_bare(dir: &Path) -> bool {
         git_command(dir, false)
-            .args(["rev-parse", "--is-inside-work-tree"])
+            .args(["rev-parse", "--is-bare-repository"])
             .output()
-            .is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"false"))
+            .is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"true"))
     }
 
     /// The variables from Git that a command must not get. In a linked worktree they name this
@@ -99,14 +102,18 @@ impl Repo {
         }
         let git_dir = |repo: &Repo| repo.git(["rev-parse", "--absolute-git-dir"]).ok();
         let by_folder = Self::discover_by_folder(&self.root).ok().flatten();
-        let is_same = by_folder
-            .is_some_and(|other| other.root == self.root && git_dir(&other) == git_dir(self));
-        if !is_same {
+        let Some(by_folder) =
+            by_folder.filter(|other| other.root == self.root && git_dir(other) == git_dir(self))
+        else {
             return Vec::new();
-        }
+        };
         let mut names = vec!["GIT_DIR", "GIT_PREFIX"];
-        // Without it, a command would not see what `git commit -a` commits.
-        if !self.has_temporary_index() {
+        // Any other index stays: `git commit -a` and scripts put what they commit there.
+        let index = |repo: &Repo| {
+            let path = repo.rev_parse_path(&["--git-path", "index"]).ok()?;
+            path.canonicalize().ok()
+        };
+        if index(self).is_some_and(|path| Some(path) == index(&by_folder)) {
             names.push("GIT_INDEX_FILE");
         }
         names
@@ -378,15 +385,18 @@ impl Repo {
         let Some(stdin) = stdin else {
             // Run by a person: look at every commit that no remote has.
             return if self.exists("HEAD") {
-                self.unpushed("HEAD", None, OsString::from("--remotes"))
+                let changes = self.unpushed("HEAD", None, OsString::from("--remotes"))?;
+                self.one_for_each_file(changes, &["HEAD"])
             } else {
                 Ok(Vec::new())
             };
         };
         let mut remotes = OsString::from("--remotes=");
         remotes.push(remote.map_or(OsStr::new("*"), |name| name.as_os_str()));
+        let stdin = String::from_utf8_lossy(stdin);
         let mut changed = Vec::new();
-        for line in String::from_utf8_lossy(stdin).lines() {
+        let mut tips = Vec::new();
+        for line in stdin.lines() {
             // From the right, because the local name can be an expression with spaces.
             let fields: Vec<_> = line.rsplitn(4, ' ').collect();
             let [remote, _, local, _] = fields[..] else {
@@ -398,14 +408,43 @@ impl Repo {
             // The remote's commit may be one that was never fetched.
             let known = (!is_zeros(remote.as_bytes()) && self.exists(remote)).then_some(remote);
             changed.extend(self.unpushed(local, known, remotes.clone())?);
+            tips.push(local);
         }
-        Ok(one_for_each_file(changed))
+        self.one_for_each_file(changed, &tips)
     }
 
     fn unpushed(&self, tip: &str, known: Option<&str>, remotes: OsString) -> Result<Vec<Change>> {
         let mut revisions = vec![OsString::from(tip), "--not".into(), remotes];
         revisions.extend(known.map(OsString::from));
-        Ok(one_for_each_file(self.changes(LOG, revisions)?))
+        self.changes(LOG, revisions)
+    }
+
+    /// One change for each file. When some commits delete a file and others do not, `tips` tell
+    /// how it ended up: a merge can keep a file that a later commit on another branch deleted.
+    fn one_for_each_file(&self, changes: Vec<Change>, tips: &[&str]) -> Result<Vec<Change>> {
+        let mut files: BTreeMap<PathBuf, BTreeSet<bool>> = BTreeMap::new();
+        for change in changes {
+            files.entry(change.path).or_default().insert(change.deleted);
+        }
+        let mut present = BTreeSet::new();
+        if files.values().any(|deleted| deleted.len() > 1) {
+            for tip in tips {
+                let args = ["ls-tree", "-r", "-z", "--name-only", "--full-tree", tip];
+                let list = self.git(args)?;
+                present.extend(list.split(|byte| *byte == 0).map(path_from_bytes));
+            }
+        }
+        Ok(files
+            .into_iter()
+            .map(|(path, deleted)| Change {
+                deleted: if deleted.len() > 1 {
+                    !present.contains(&path)
+                } else {
+                    deleted.contains(&true)
+                },
+                path,
+            })
+            .collect())
     }
 
     fn between(&self, old: &OsStr, new: &OsStr) -> Result<Vec<Change>> {
@@ -485,22 +524,6 @@ fn differences<T: PartialEq>(
         .chain(earlier.keys())
         .filter(|path| now.get(*path) != earlier.get(*path))
         .cloned()
-        .collect()
-}
-
-/// One change for each file. It counts as deleted only when nothing else happened to it, because
-/// a merge can keep a file that a later commit on another branch deleted.
-fn one_for_each_file(changes: Vec<Change>) -> Vec<Change> {
-    let mut files = BTreeMap::new();
-    for change in changes {
-        files
-            .entry(change.path)
-            .and_modify(|deleted| *deleted &= change.deleted)
-            .or_insert(change.deleted);
-    }
-    files
-        .into_iter()
-        .map(|(path, deleted)| Change { path, deleted })
         .collect()
 }
 

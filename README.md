@@ -87,7 +87,7 @@ types = ["feat", "fix", "docs", "refactor", "perf", "test", "build", "ci", "chor
 
 A command is skipped when no changed file matches its `glob`. A `*` stays in one folder, so `*.rs` finds only files in the root and `**/*.rs` finds them everywhere.
 
-After you add a hook, run `snowhook install` again. Changes to the commands of a hook need nothing. A hook that you take out of `snowhook.toml` stays installed and does nothing, because another branch may still need it. `snowhook uninstall` removes every hook.
+After you add a hook, run `snowhook install` again. Changes to the commands of a hook need nothing. A hook that you take out of `snowhook.toml` stays installed and only says that it was skipped, because another branch may still need it. `snowhook uninstall` removes every hook.
 
 [Configuration](docs/configuration.md) lists every setting.
 

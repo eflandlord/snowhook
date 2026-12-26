@@ -366,6 +366,17 @@ fn only_what_git_writes_counts_as_a_merge() {
 }
 
 #[test]
+fn a_merge_of_a_path_or_an_address_passes() {
+    for text in [
+        "Merge ../up into main",
+        "Merge /srv/up.git into main",
+        "Merge git@example.com:up.git into main",
+    ] {
+        assert_eq!(names(&commit(text)), [""; 0], "{text}");
+    }
+}
+
+#[test]
 fn every_pr_number_at_the_end_is_left_out_of_the_length() {
     let exact = format!("feat: {}", "a".repeat(66));
     assert_eq!(names(&title(&format!("{exact} (#5) (#9)"))), [""; 0]);

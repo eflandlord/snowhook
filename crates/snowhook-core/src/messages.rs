@@ -128,9 +128,16 @@ fn is_merge(header: &str) -> bool {
         ];
         known.iter().any(|start| rest.starts_with(start))
             // GitHub's own merges name two commits. Other text with "into" is someone's title.
-            || rest.split_once(" into ").is_some_and(|(from, _)| is_commit_id(from))
+            || rest
+                .split_once(" into ")
+                .is_some_and(|(from, _)| is_commit_id(from) || is_address(from))
             || rest.contains("://")
     })
+}
+
+/// A path or `host:path`, which `git pull` puts in its message as someone typed it.
+fn is_address(text: &str) -> bool {
+    !text.contains(' ') && (text.starts_with(['.', '/']) || text.contains(':'))
 }
 
 fn is_commit_id(word: &str) -> bool {

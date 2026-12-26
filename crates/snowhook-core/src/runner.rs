@@ -238,7 +238,12 @@ impl Run<'_> {
                 Some(Vec::new())
             };
             if !has_dir && files.is_some() && !self.all_files {
-                return Err(no_folder());
+                return Err(Error::new(format!(
+                    "files in the folder {} changed, but it is not checked out, so `{}` cannot check them. \
+                     Get it with `git sparse-checkout add {0}` or `git checkout -- {0}`",
+                    base.display(),
+                    command.name
+                )));
             }
             jobs.push(Job {
                 command,
