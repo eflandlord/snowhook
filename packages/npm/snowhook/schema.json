@@ -20,7 +20,7 @@
           "$ref": "#/definitions/hook"
         },
         "pre-commit": {
-          "$ref": "#/definitions/hook"
+          "$ref": "#/definitions/pre-commit-hook"
         },
         "pre-merge-commit": {
           "$ref": "#/definitions/hook"
@@ -66,7 +66,8 @@
           "description": "The types that are allowed",
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[\\p{L}\\p{N}_-]+$"
           },
           "default": [
             "feat",
@@ -79,7 +80,8 @@
             "ci",
             "chore",
             "revert"
-          ]
+          ],
+          "minItems": 1
         },
         "scopes": {
           "description": "The scopes that are allowed. Empty means any scope",
@@ -97,7 +99,7 @@
         "max_length": {
           "description": "The most characters in the first line",
           "type": "integer",
-          "minimum": 0,
+          "minimum": 1,
           "default": 72
         },
         "forbid_capital": {
@@ -204,13 +206,16 @@
           "description": "Run only when one of these files changed",
           "anyOf": [
             {
-              "type": "string"
+              "type": "string",
+              "pattern": "^(?!\\./|/)(?=.*\\S)"
             },
             {
               "type": "array",
               "items": {
-                "type": "string"
-              }
+                "type": "string",
+                "pattern": "^(?!\\./|/)(?=.*\\S)"
+              },
+              "minItems": 1
             }
           ]
         },
@@ -218,19 +223,107 @@
           "description": "Files to leave out",
           "anyOf": [
             {
-              "type": "string"
+              "type": "string",
+              "pattern": "^(?!\\./|/)(?=.*\\S)"
             },
             {
               "type": "array",
               "items": {
-                "type": "string"
+                "type": "string",
+                "pattern": "^(?!\\./|/)(?=.*\\S)"
               }
             }
           ]
         },
         "cwd": {
           "description": "The folder to run in, relative to the repository. Globs and file names are then relative to it too",
-          "type": "string"
+          "type": "string",
+          "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$))"
+        },
+        "env": {
+          "description": "Extra environment variables",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "shell": {
+          "description": "Whether to run the line with `sh`, for pipes and variables",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "pre-commit-hook": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "parallel": {
+          "description": "Whether to run the commands at the same time. Otherwise they run in order and stop at the first failure",
+          "type": "boolean",
+          "default": false
+        },
+        "commands": {
+          "description": "The commands to run",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/pre-commit-command"
+          }
+        }
+      }
+    },
+    "pre-commit-command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "run"],
+      "properties": {
+        "name": {
+          "description": "The name shown in the summary",
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "run": {
+          "description": "The program and its arguments. `{staged_files}` becomes the files this hook is about, and `{hook_args}` the arguments Git gives the hook",
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "glob": {
+          "description": "Run only when one of these files changed",
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(?!\\./|/)(?=.*\\S)"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^(?!\\./|/)(?=.*\\S)"
+              },
+              "minItems": 1
+            }
+          ]
+        },
+        "exclude": {
+          "description": "Files to leave out",
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(?!\\./|/)(?=.*\\S)"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^(?!\\./|/)(?=.*\\S)"
+              }
+            }
+          ]
+        },
+        "cwd": {
+          "description": "The folder to run in, relative to the repository. Globs and file names are then relative to it too",
+          "type": "string",
+          "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$))"
         },
         "env": {
           "description": "Extra environment variables",

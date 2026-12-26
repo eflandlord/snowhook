@@ -22,16 +22,16 @@ For completion in editors with a TOML extension, put this in the first line when
 |---|---|---|
 | `name` | required | The name in the summary |
 | `run` | required | The program and its arguments |
-| `glob` | every file | A pattern or a list of patterns. The command runs only when a file that matches changed |
+| `glob` | every file | A pattern or a list of patterns. The command runs only when a file that matches changed. `*` stays in one folder, so use `**/*.rs` for every folder. Do not start a pattern with `/` or `./` |
 | `exclude` | none | A pattern or a list of patterns for files to leave out |
-| `cwd` | the root | The folder to run in, relative to the root. Patterns and file names are then relative to this folder |
+| `cwd` | the root | The folder to run in, relative to the root. Patterns and file names are then relative to this folder, and the command runs only when a file in it changed |
 | `env` | none | Extra environment variables, such as `{ RUST_LOG = "debug" }` |
 | `shell` | `false` | Runs the line with `sh`, on Windows too. It allows pipes and variables |
 | `stages_files` | `false` | Lets a `pre-commit` command change what is staged, as `lint-staged` does |
 
 `run` can contain two placeholders, each as a separate word:
 
-- `{staged_files}` becomes the changed files that match, each as its own argument. Spaces and special characters in names are safe. When there are too many files for one command line, the command runs several times.
+- `{staged_files}` becomes the changed files that match, each as its own argument. Symbolic links are left out, because many tools refuse them. Spaces and special characters in names are safe. When there are too many files for one command line, the command runs several times.
 - `{hook_args}` becomes the arguments that Git gives the hook.
 
 ### Which files count
@@ -46,6 +46,10 @@ For completion in editors with a TOML extension, put this in the first line when
 | Any hook with `snowhook run <hook> --all-files` | Every tracked file |
 
 A deleted file lets a command run, but it is never passed as `{staged_files}`.
+
+### Where programs are found
+
+A command looks for its program in `node_modules/.bin` and `.venv` first, from its folder up to the root, and then on your `PATH`. So the project's own version of a tool is used, also when you commit from an editor.
 
 ### What a command sees
 
@@ -73,7 +77,7 @@ These rules apply to commit messages and pull request titles. When this section 
 | `types` | `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert` | The types that are allowed |
 | `scopes` | `[]` | The scopes that are allowed. Empty allows any scope |
 | `require_scope` | `false` | Requires a scope, such as `feat(api): ` |
-| `max_length` | `72` | The most characters in the first line. ` (#123)` at the end does not count |
+| `max_length` | `72` | The most characters in the first line. One or more ` (#123)` at the end do not count |
 | `forbid_capital` | `false` | Rejects a description that starts with a capital letter. Words such as `API` pass |
 | `forbid_full_stop` | `false` | Rejects a description that ends with a full stop |
 
@@ -94,7 +98,7 @@ These rules apply to the body of a pull request. `snowhook pr` and the GitHub Ac
 | `require_breaking_details` | `false` | When the title has a `!`, requires a `Breaking changes` section or a `BREAKING CHANGE:` note |
 | `ignore_authors` | `[]` | Accounts whose bodies are not checked, such as `dependabot[bot]`. Their titles still are |
 
-Comments and unchanged text from the pull request template do not count as content. Headings, checkboxes and links inside code blocks are ignored.
+Comments and unchanged text from the pull request template do not count as content. This includes a list in the template from which people delete what does not apply: the lines that stay are unchanged, so ask for a sentence or use `require_checked`. Headings, checkboxes and links inside code blocks are ignored.
 
 ## Environment variables
 

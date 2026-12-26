@@ -36,13 +36,24 @@ fn commit_msg_commands_run_after_the_message_check() {
 }
 
 #[test]
-fn removing_messages_removes_the_hook() {
+fn installing_without_messages_keeps_the_check_for_other_branches() {
     let repo = Repo::with_config(MESSAGES);
     repo.snowhook(&["install"]).expect(0);
     assert!(repo.exists(".git/hooks/commit-msg"));
-    repo.write("snowhook.toml", "");
+    let before = repo.read(".git/hooks/commit-msg");
+    for config in ["", &common::shell("commit-msg", "x", "true", "")] {
+        repo.write("snowhook.toml", config);
+        repo.snowhook(&["install"]).expect(0);
+        assert!(
+            repo.read(".git/hooks/commit-msg")
+                .contains("commit-msg --hook")
+        );
+    }
+    repo.write("snowhook.toml", MESSAGES);
+    commit(&repo, "bad").expect(1);
+    repo.snowhook(&["uninstall"]).expect(0);
     repo.snowhook(&["install"]).expect(0);
-    assert!(!repo.exists(".git/hooks/commit-msg"));
+    assert_eq!(repo.read(".git/hooks/commit-msg"), before);
 }
 
 #[test]
@@ -402,4 +413,60 @@ fn github_format_works_without_a_summary_file() {
         text.contains("::error title=Pull request title::"),
         "{text}"
     );
+}
+
+/// Commits with a message that someone writes in an editor.
+fn commit_in_editor(repo: &Repo, message: &str) -> Run {
+    repo.write("../message", message);
+    let output = repo
+        .command("git", &repo.root)
+        .args(["commit", "--allow-empty"])
+        .env("GIT_EDITOR", "cp ../message")
+        .output()
+        .unwrap();
+    output.into()
+}
+
+#[test]
+fn lines_with_a_hash_from_an_editor_count_when_git_keeps_them() {
+    let repo = Repo::with_config(MESSAGES);
+    repo.snowhook(&["install"]).expect(0);
+    let hash_first = "#12 Fix the crash\nfeat: b\n";
+    commit_in_editor(&repo, hash_first).expect(0);
+    assert_eq!(repo.git(&["log", "-1", "--format=%B"]), "feat: b");
+    for mode in ["scissors", "whitespace", "verbatim"] {
+        repo.git(&["config", "commit.cleanup", mode]);
+        let run = commit_in_editor(&repo, hash_first);
+        assert_ne!(run.code, 0, "{mode}: {}", run.text);
+        commit_in_editor(&repo, "feat: c\n\n#12 is the issue\n").expect(0);
+    }
+    repo.git(&["config", "commit.cleanup", "scissors"]);
+    let cut = "feat: d\n# ------------------------ >8 ------------------------\ndiff\n";
+    commit_in_editor(&repo, cut).expect(0);
+    repo.git(&["config", "commit.cleanup", "strip"]);
+    commit_in_editor(&repo, hash_first).expect(0);
+}
+
+#[test]
+fn running_the_commit_msg_hook_by_hand_points_to_the_message_check() {
+    let repo = Repo::with_config(MESSAGES);
+    repo.write("message", "Bad");
+    let text = repo
+        .snowhook(&["run", "commit-msg", "--", "message"])
+        .expect(0);
+    assert!(text.contains("snowhook commit-msg <file>"), "{text}");
+}
+
+#[test]
+fn a_checked_message_is_not_called_skipped() {
+    let repo = Repo::with_config(&format!(
+        "{MESSAGES}\n{}",
+        common::shell("commit-msg", "x", "true", "")
+    ));
+    repo.snowhook(&["install"]).expect(0);
+    repo.write("snowhook.toml", MESSAGES);
+    repo.snowhook(&["install"]).expect(0);
+    let text = commit(&repo, "feat: a").expect(0);
+    assert!(!text.contains("skipped"), "{text}");
+    commit(&repo, "bad").expect(1);
 }

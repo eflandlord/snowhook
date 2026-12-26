@@ -1,6 +1,6 @@
 //! Checks commit messages and PR titles against Conventional Commits and `[messages]`.
 
-use crate::config::{Messages, closest};
+use crate::config::Messages;
 
 /// One thing to fix. `rule` is a fixed name for programs, `message` is for people.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +62,7 @@ pub fn check_title(title: &str, rules: &Messages) -> Checked {
         );
         let inner = check_header(rest, rules);
         let suggestion = if inner.problems.is_empty() {
-            Some(rest.to_owned())
+            Some(rest.to_owned()).filter(|rest| !rest.contains(is_hidden_control))
         } else {
             inner.suggestion
         };
@@ -78,15 +78,9 @@ pub fn check_title(title: &str, rules: &Messages) -> Checked {
 /// Checks a commit message file. `comment` starts the lines that Git will remove, if it will.
 pub fn check_commit(text: &str, rules: &Messages, comment: Option<&str>) -> Checked {
     let is_comment = |line: &str| comment.is_some_and(|comment| line.starts_with(comment));
-    let is_scissors = |line: &str| {
-        let rest = comment.and_then(|comment| line.strip_prefix(comment));
-        rest.is_some_and(|rest| {
-            rest.trim_end() == " ------------------------ >8 ------------------------"
-        })
-    };
-    let mut lines = text
+    let mut lines = comment
+        .map_or(text, |comment| above_scissors(text, comment))
         .lines()
-        .take_while(|line| !is_scissors(line))
         .filter(|line| !is_comment(line))
         .map(str::trim_end)
         .skip_while(|line| line.is_empty());
@@ -107,6 +101,19 @@ pub fn check_commit(text: &str, rules: &Messages, comment: Option<&str>) -> Chec
     checked
 }
 
+/// The part of a message that Git keeps when it cuts it at a line with scissors, `>8`.
+pub fn above_scissors<'a>(text: &'a str, comment: &str) -> &'a str {
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        let rest = line.strip_prefix(comment).map(str::trim_end);
+        if rest == Some(" ------------------------ >8 ------------------------") {
+            break;
+        }
+        end += line.len();
+    }
+    &text[..end]
+}
+
 fn is_merge(header: &str) -> bool {
     header.strip_prefix("Merge ").is_some_and(|rest| {
         let known = [
@@ -120,9 +127,21 @@ fn is_merge(header: &str) -> bool {
             "pull request ",
         ];
         known.iter().any(|start| rest.starts_with(start))
-            || rest.contains(" into ")
+            // GitHub's own merges name two commits. Other text with "into" is someone's title.
+            || rest
+                .split_once(" into ")
+                .is_some_and(|(from, _)| is_commit_id(from) || is_address(from))
             || rest.contains("://")
     })
+}
+
+/// A path or `host:path`, which `git pull` puts in its message as someone typed it.
+fn is_address(text: &str) -> bool {
+    !text.contains(' ') && (text.starts_with(['.', '/']) || text.contains(':'))
+}
+
+fn is_commit_id(word: &str) -> bool {
+    word.len() >= 7 && word.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn is_revert(header: &str) -> bool {
@@ -247,6 +266,12 @@ fn draft(header: &str, rules: &Messages) -> Checked {
                 .unwrap_or_else(|| "scope".into()),
         ));
     }
+    if prefix.misplaced_mark {
+        problems.push(Problem::new(
+            "misplaced-mark",
+            "the `!` must come after the scope, right before the colon",
+        ));
+    }
     if prefix.misplaced_space {
         problems.push(Problem::new(
             "misplaced-space",
@@ -307,6 +332,8 @@ struct Prefix<'a> {
     kind: &'a str,
     scope: Option<&'a str>,
     breaking: bool,
+    /// The `!` is before the scope, as in `type!(scope): description`.
+    misplaced_mark: bool,
     misplaced_space: bool,
     description: &'a str,
 }
@@ -326,34 +353,44 @@ impl<'a> Prefix<'a> {
         };
         let mut rest = skip_space(rest);
         let mut scope = None;
+        let after_mark = rest
+            .strip_prefix('!')
+            .map(|rest| rest.trim_start_matches(' '));
+        let after_mark = after_mark.filter(|rest| rest.starts_with('('));
+        rest = after_mark.unwrap_or(rest);
         if let Some(inside) = rest.strip_prefix('(') {
             let (found, after) = inside.split_once(')')?;
             scope = Some(found);
             rest = skip_space(after);
         }
-        let breaking = rest.starts_with('!');
-        if breaking {
+        let has_mark = rest.starts_with('!');
+        if has_mark {
             rest = skip_space(&rest[1..]);
         }
         let description = rest.strip_prefix(':')?;
         Some(Prefix {
             kind,
             scope,
-            breaking,
+            breaking: has_mark || after_mark.is_some(),
+            misplaced_mark: after_mark.is_some(),
             misplaced_space: spaced,
             description,
         })
     }
 }
 
-/// Splits off the ` (#123)` that GitHub adds when it squashes a pull request.
+/// Splits off the ` (#123)` that GitHub adds when it squashes a pull request. A title that was
+/// squashed before, such as that of a backport, has several.
 fn split_pr_number(header: &str) -> (&str, &str) {
-    let split = header.rfind(" (#").filter(|start| {
-        header[start + 3..].strip_suffix(')').is_some_and(|number| {
+    let mut text = header;
+    while let Some(start) = text.rfind(" (#").filter(|start| {
+        text[start + 3..].strip_suffix(')').is_some_and(|number| {
             !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
         })
-    });
-    header.split_at(split.unwrap_or(header.len()))
+    }) {
+        text = &text[..start];
+    }
+    header.split_at(text.len())
 }
 
 fn check_length(text: &str, rules: &Messages, problems: &mut Vec<Problem>) {
@@ -397,11 +434,27 @@ fn closest_scope(scope: &str, rules: &Messages) -> Option<String> {
 }
 
 fn closest_in_any_case<'a>(word: &str, known: &[&'a str]) -> Option<&'a str> {
-    let same = known
-        .iter()
-        .find(|known| known.eq_ignore_ascii_case(word))
-        .copied();
-    same.or_else(|| closest(&word.to_lowercase(), known))
+    let word = word.to_lowercase();
+    let find = |fits: fn(&str, &str) -> bool| {
+        let mut found = known
+            .iter()
+            .filter(|known| fits(&known.to_lowercase(), &word));
+        found.next().copied()
+    };
+    // Any other letter could make it another word: `cli` is not `ci`.
+    find(|known, word| known == word).or_else(|| find(is_swapped))
+}
+
+/// Whether two neighbouring letters changed places, as in `fxi` for `fix`.
+fn is_swapped(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<_>, Vec<_>) = (a.chars().collect(), b.chars().collect());
+    let Some(at) = a.iter().zip(&b).position(|(a, b)| a != b) else {
+        return false;
+    };
+    a.len() == b.len()
+        && a.len() > at + 1
+        && (a[at], a[at + 1]) == (b[at + 1], b[at])
+        && a[at + 2..] == b[at + 2..]
 }
 
 /// Turns "Fixed the crash" into "fix: the crash" and "Add login" into "feat: add login". `None`
@@ -420,8 +473,8 @@ fn guess_type(text: &str, rules: &Messages) -> Option<String> {
         let known = |name: &str| rules.types.iter().find(|kind| kind.as_str() == name);
         let alias = ALIASES.iter().find(|(from, _)| *from == word);
         if let Some(found) = known(&word).or_else(|| alias.and_then(|(_, to)| known(to))) {
-            // "fixed" says nothing that "fix: " does not already say.
-            if word.starts_with(found.as_str()) {
+            // "fixed" says nothing that "fix: " does not already say. "Feature flags" does.
+            if word == *found || ["fixes", "fixed", "refactoring"].contains(&word.as_str()) {
                 return Some(format!("{found}: {}", rest.trim_start()));
             }
             kind = found;
@@ -454,7 +507,8 @@ fn mentions_type(text: &str, rules: &Messages) -> bool {
         }
         let rest = text[at..].trim_start();
         let separator = rest.starts_with([':', '：', '(', ')', '[', ']', '|', '/', '–', '—'])
-            || rest.starts_with("- ");
+            || rest.starts_with("- ")
+            || start == 0 && rest.starts_with(['!', ';']);
         if separator && is_type(&text[start..at]) {
             return true;
         }
@@ -470,7 +524,12 @@ fn starts_with_capital(text: &str) -> bool {
     word.starts_with(char::is_uppercase) && !acronym
 }
 
+/// Leaves names such as "GitHub" as they are.
 fn lower_first(text: &str) -> String {
+    let word = text.chars().take_while(|c| c.is_alphanumeric());
+    if word.skip(1).any(char::is_uppercase) {
+        return text.to_owned();
+    }
     let mut chars = text.chars();
     chars
         .next()

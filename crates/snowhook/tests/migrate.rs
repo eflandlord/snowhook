@@ -285,3 +285,30 @@ fn a_renamed_dependency_of_a_workspace_is_removed_everywhere() {
     assert!(!repo.read("Cargo.toml").contains("husky"));
     assert!(!repo.read("a/Cargo.toml").contains("hooks"));
 }
+
+#[test]
+fn a_line_that_stays_is_not_listed_as_removed() {
+    let repo = with_cargo("[dev-dependencies]\ncargo-husky = \"1\"\n");
+    let patch =
+        "\n[patch.crates-io]\ncargo-husky = { git = \"https://example.com/cargo-husky\" }\n";
+    let manifest = repo.read("Cargo.toml") + patch;
+    repo.write("Cargo.toml", &manifest);
+    let line = manifest.lines().count();
+    let found = snowhook_core::git::Repo::discover_by_folder(&repo.root);
+    let migration = snowhook_core::migrate::Migration::plan(&found.unwrap().unwrap()).unwrap();
+    let changes: Vec<_> = migration
+        .edits
+        .iter()
+        .flat_map(|edit| &edit.changes)
+        .collect();
+    let place = format!("Cargo.toml:{line}");
+    assert!(
+        changes.iter().all(|change| !change.contains(&place)),
+        "{changes:?}"
+    );
+    assert!(
+        migration.notes.iter().any(|note| note.contains(&place)),
+        "{:?}",
+        migration.notes
+    );
+}

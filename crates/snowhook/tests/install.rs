@@ -63,14 +63,21 @@ fn creates_a_missing_hooks_folder() {
 }
 
 #[test]
-fn a_hook_removed_from_the_config_is_removed_on_the_next_install() {
+fn a_hook_that_this_config_does_not_have_stays_until_uninstall() {
     let repo = Repo::with_config(&(passing() + &shell("pre-push", "p", "true", "")));
     repo.snowhook(&["install"]).expect(0);
     assert!(repo.exists(".git/hooks/pre-push"));
     repo.write("snowhook.toml", &passing());
-    repo.snowhook(&["install"]).expect(0);
+    let text = repo.snowhook(&["install"]).expect(0);
+    assert!(
+        text.contains("pre-push: not in snowhook.toml here"),
+        "{text}"
+    );
+    assert!(repo.exists(".git/hooks/pre-push"));
+    let text = repo.snowhook(&["doctor"]).expect(0);
+    assert!(text.contains("pre-push is installed"), "{text}");
+    repo.snowhook(&["uninstall"]).expect(0);
     assert!(!repo.exists(".git/hooks/pre-push"));
-    assert!(repo.exists(".git/hooks/pre-commit"));
 }
 
 #[test]
@@ -627,4 +634,56 @@ fn a_hooks_path_that_climbs_out_through_a_missing_folder_is_refused() {
     repo.git(&["config", "core.hooksPath", "missing/../../shared"]);
     repo.snowhook(&["install"]).expect(2);
     assert!(!repo.home.path().join("shared").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hook_that_links_to_another_hook_is_never_lost() {
+    let link = |repo: &Repo| {
+        repo.write_script(".git/hooks/pre-commit", OWN_HOOK);
+        std::os::unix::fs::symlink("pre-commit", repo.root.join(".git/hooks/pre-push")).unwrap();
+    };
+    let repo = Repo::with_config(&passing());
+    link(&repo);
+    let text = repo.snowhook(&["install", "--force"]).expect(2);
+    assert!(
+        text.contains("pre-push") && text.contains("Nothing was changed"),
+        "{text}"
+    );
+    assert_eq!(repo.read(".git/hooks/pre-commit"), OWN_HOOK);
+
+    let repo = Repo::with_config(&(passing() + &shell("pre-push", "y", "true", "")));
+    link(&repo);
+    repo.snowhook(&["install", "--force"]).expect(0);
+    assert!(repo.read(".git/hooks/pre-push").contains(MARKER));
+    repo.snowhook(&["uninstall"]).expect(0);
+    let pre_push = repo.root.join(".git/hooks/pre-push");
+    assert_eq!(
+        fs::read_link(pre_push).unwrap().to_str(),
+        Some("pre-commit")
+    );
+    assert_eq!(repo.read(".git/hooks/pre-push"), OWN_HOOK);
+}
+
+#[cfg(unix)]
+#[test]
+fn installing_again_repairs_a_hook_that_git_skips() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::with_config(&failing());
+    repo.snowhook(&["install"]).expect(0);
+    let hook = repo.root.join(".git/hooks/pre-commit");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o644)).unwrap();
+    let text = repo.snowhook(&["install"]).expect(0);
+    assert!(text.contains("pre-commit: installed"), "{text}");
+    let run = repo.git_in(&repo.root, &["commit", "--allow-empty", "-m", "x"]);
+    assert_ne!(run.code, 0, "{}", run.text);
+}
+
+#[test]
+fn an_empty_hooks_path_is_refused() {
+    let repo = Repo::with_config(&passing());
+    repo.git(&["config", "core.hooksPath", ""]);
+    let text = repo.snowhook(&["install"]).expect(2);
+    assert!(text.contains("core.hooksPath"), "{text}");
+    assert!(!repo.exists("pre-commit"));
 }

@@ -1,4 +1,5 @@
-//! Everything Snowhook asks Git. It only reads: nothing here stages, stashes or resets.
+//! Everything Snowhook asks Git. Nothing here stages, stashes or resets. The only thing it writes
+//! is the setting `core.hooksPath`, when `install` takes it back from Husky.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -22,6 +23,15 @@ pub struct Repo {
 pub struct Change {
     pub path: PathBuf,
     pub deleted: bool,
+}
+
+/// What Git does with the lines of a commit message that look like comments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Comments {
+    Removed,
+    Kept,
+    /// They stay too, but the message ends at the line with scissors.
+    KeptAboveScissors,
 }
 
 /// The unstaged edits in the working copy at one moment.
@@ -61,6 +71,54 @@ impl Repo {
         }))
     }
 
+    /// Whether the index has a file in this folder.
+    pub fn tracks_folder(&self, folder: &Path) -> bool {
+        // The slash at the end makes sure that a file with this name does not count.
+        let mut folder = folder.as_os_str().to_owned();
+        folder.push("/");
+        self.git([
+            OsStr::new("--literal-pathspecs"),
+            OsStr::new("ls-files"),
+            OsStr::new("--"),
+            folder.as_os_str(),
+        ])
+        .is_ok_and(|files| !files.is_empty())
+    }
+
+    /// Whether `dir` is in a bare repository, which has no files on disk.
+    pub fn is_bare(dir: &Path) -> bool {
+        git_command(dir, false)
+            .args(["rev-parse", "--is-bare-repository"])
+            .output()
+            .is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"true"))
+    }
+
+    /// The variables from Git that a command must not get. In a linked worktree they name this
+    /// repository, so `git` in a command would use it from every folder, even a temporary one.
+    pub fn variables_to_clear(&self) -> Vec<&'static str> {
+        let is_set = |name: &str| std::env::var_os(name).is_some();
+        if !is_set("GIT_DIR") || is_set("GIT_WORK_TREE") {
+            return Vec::new();
+        }
+        let git_dir = |repo: &Repo| repo.git(["rev-parse", "--absolute-git-dir"]).ok();
+        let by_folder = Self::discover_by_folder(&self.root).ok().flatten();
+        let Some(by_folder) =
+            by_folder.filter(|other| other.root == self.root && git_dir(other) == git_dir(self))
+        else {
+            return Vec::new();
+        };
+        let mut names = vec!["GIT_DIR", "GIT_PREFIX"];
+        // Any other index stays: `git commit -a` and scripts put what they commit there.
+        let index = |repo: &Repo| {
+            let path = repo.rev_parse_path(&["--git-path", "index"]).ok()?;
+            path.canonicalize().ok()
+        };
+        if index(self).is_some_and(|path| Some(path) == index(&by_folder)) {
+            names.push("GIT_INDEX_FILE");
+        }
+        names
+    }
+
     fn git(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Vec<u8>> {
         let mut command = git_command(&self.root, self.ignores_env);
         run_git(command.args(args))
@@ -68,6 +126,15 @@ impl Repo {
 
     /// Where Git looks for hooks. It may not exist yet.
     pub fn hooks_dir(&self) -> Result<PathBuf> {
+        if let Some((_, value)) = self.hooks_path_settings().last()
+            && value.is_empty()
+        {
+            return Err(Error::new(
+                "the Git setting core.hooksPath is empty, so Git runs no hooks at all.\n\
+                 See where it is set, and remove it there:\n\
+                 \n    git config --show-origin --get-all core.hooksPath",
+            ));
+        }
         // Asked from the root, because Git gives a relative core.hooksPath as it was written.
         self.rev_parse_path(&["--git-path", "hooks"])
     }
@@ -161,6 +228,15 @@ impl Repo {
 
     pub fn has_remote(&self) -> bool {
         self.git(["remote"]).is_ok_and(|names| !names.is_empty())
+    }
+
+    /// Whether the address of a remote names GitHub. A server of a company may have another name.
+    pub fn has_github_remote(&self) -> bool {
+        self.git(["remote", "--verbose"]).is_ok_and(|list| {
+            String::from_utf8_lossy(&list)
+                .to_lowercase()
+                .contains("github")
+        })
     }
 
     /// Whether a tracked file with this name contains `text`.
@@ -273,17 +349,24 @@ impl Repo {
         self.exists("MERGE_HEAD")
     }
 
-    /// Whether Git keeps lines that look like comments in the message of the commit whose hook is
-    /// running. It removes them only when someone wrote the message in an editor.
-    pub fn keeps_comments(&self) -> bool {
+    /// What happens to comments in the message of the commit whose hook is running.
+    pub fn comments(&self) -> Comments {
+        // A rebase adds comments of its own to squashed commits, and removes them.
+        if self
+            .rev_parse_path(&["--git-path", "rebase-merge"])
+            .is_ok_and(|folder| folder.exists())
+        {
+            return Comments::Removed;
+        }
         // This is how Git tells its hooks that no editor opens.
-        std::env::var_os("GIT_EDITOR").is_some_and(|editor| editor == ":")
-            && !self.git(["config", "--get", "commit.cleanup"])
-                .is_ok_and(|mode| trim_newline(&mode) == b"strip")
-            // A rebase adds comments of its own to squashed commits, and removes them.
-            && !self
-                .rev_parse_path(&["--git-path", "rebase-merge"])
-                .is_ok_and(|folder| folder.exists())
+        let has_editor = std::env::var_os("GIT_EDITOR").is_none_or(|editor| editor != ":");
+        let mode = self.git(["config", "--get", "commit.cleanup"]);
+        match (trim_newline(&mode.unwrap_or_default()), has_editor) {
+            (b"strip", _) => Comments::Removed,
+            (_, false) => Comments::Kept,
+            (b"scissors" | b"whitespace" | b"verbatim", true) => Comments::KeptAboveScissors,
+            (_, true) => Comments::Removed,
+        }
     }
 
     /// What starts the comment lines that Git removes from commit messages.
@@ -302,15 +385,18 @@ impl Repo {
         let Some(stdin) = stdin else {
             // Run by a person: look at every commit that no remote has.
             return if self.exists("HEAD") {
-                self.unpushed("HEAD", None, OsString::from("--remotes"))
+                let changes = self.unpushed("HEAD", None, OsString::from("--remotes"))?;
+                self.one_for_each_file(changes, &["HEAD"])
             } else {
                 Ok(Vec::new())
             };
         };
         let mut remotes = OsString::from("--remotes=");
         remotes.push(remote.map_or(OsStr::new("*"), |name| name.as_os_str()));
-        let mut files = BTreeMap::new();
-        for line in String::from_utf8_lossy(stdin).lines() {
+        let stdin = String::from_utf8_lossy(stdin);
+        let mut changed = Vec::new();
+        let mut tips = Vec::new();
+        for line in stdin.lines() {
             // From the right, because the local name can be an expression with spaces.
             let fields: Vec<_> = line.rsplitn(4, ' ').collect();
             let [remote, _, local, _] = fields[..] else {
@@ -321,27 +407,43 @@ impl Repo {
             }
             // The remote's commit may be one that was never fetched.
             let known = (!is_zeros(remote.as_bytes()) && self.exists(remote)).then_some(remote);
-            for change in self.unpushed(local, known, remotes.clone())? {
-                files.entry(change.path).or_insert(change.deleted);
-            }
+            changed.extend(self.unpushed(local, known, remotes.clone())?);
+            tips.push(local);
         }
-        Ok(files
-            .into_iter()
-            .map(|(path, deleted)| Change { path, deleted })
-            .collect())
+        self.one_for_each_file(changed, &tips)
     }
 
     fn unpushed(&self, tip: &str, known: Option<&str>, remotes: OsString) -> Result<Vec<Change>> {
         let mut revisions = vec![OsString::from(tip), "--not".into(), remotes];
         revisions.extend(known.map(OsString::from));
-        // Commits come newest first, so the first mention of a file is how it ended up.
-        let mut files = BTreeMap::new();
-        for change in self.changes(LOG, revisions)? {
-            files.entry(change.path).or_insert(change.deleted);
+        self.changes(LOG, revisions)
+    }
+
+    /// One change for each file. When some commits delete a file and others do not, `tips` tell
+    /// how it ended up: a merge can keep a file that a later commit on another branch deleted.
+    fn one_for_each_file(&self, changes: Vec<Change>, tips: &[&str]) -> Result<Vec<Change>> {
+        let mut files: BTreeMap<PathBuf, BTreeSet<bool>> = BTreeMap::new();
+        for change in changes {
+            files.entry(change.path).or_default().insert(change.deleted);
+        }
+        let mut present = BTreeSet::new();
+        if files.values().any(|deleted| deleted.len() > 1) {
+            for tip in tips {
+                let args = ["ls-tree", "-r", "-z", "--name-only", "--full-tree", tip];
+                let list = self.git(args)?;
+                present.extend(list.split(|byte| *byte == 0).map(path_from_bytes));
+            }
         }
         Ok(files
             .into_iter()
-            .map(|(path, deleted)| Change { path, deleted })
+            .map(|(path, deleted)| Change {
+                deleted: if deleted.len() > 1 {
+                    !present.contains(&path)
+                } else {
+                    deleted.contains(&true)
+                },
+                path,
+            })
             .collect())
     }
 
@@ -426,8 +528,8 @@ fn differences<T: PartialEq>(
 }
 
 /// Lists the files of each commit. `-c` adds what a merge changed by hand, and nothing that
-/// came unchanged from either side.
-const LOG: [&str; 4] = ["log", "--format=", "-c", "--no-show-signature"];
+/// came unchanged from either side. `--root` includes the first commit, whatever `log.showRoot` is.
+const LOG: [&str; 5] = ["log", "--format=", "-c", "--root", "--no-show-signature"];
 
 /// The mode Git gives a submodule.
 const SUBMODULE: &[u8] = b"160000";
@@ -477,6 +579,11 @@ fn hash_file(path: &Path) -> Option<u64> {
 
 fn is_zeros(id: &[u8]) -> bool {
     !id.is_empty() && id.iter().all(|byte| *byte == b'0')
+}
+
+/// Whether there is a `git` to start.
+pub fn is_installed() -> bool {
+    which::which("git").is_ok()
 }
 
 fn git_command(dir: &Path, ignores_env: bool) -> Command {

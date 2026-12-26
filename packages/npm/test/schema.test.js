@@ -27,7 +27,8 @@ function problem(config) {
   return done.status === 2 ? done.stderr : undefined;
 }
 
-const { hook, command } = schema.definitions;
+const hook = schema.definitions["pre-commit-hook"];
+const command = schema.definitions["pre-commit-command"];
 for (const [table, properties] of [
   ["", schema.properties],
   ["[messages]", schema.properties.messages.properties],
@@ -44,6 +45,12 @@ for (const [table, properties] of [
     assert.deepEqual(Object.keys(properties).sort(), known.sort());
   });
 }
+
+test("only pre-commit may stage files", () => {
+  const { stages_files: _, ...others } = command.properties;
+  assert.deepEqual(schema.definitions.command.properties, others);
+  assert.deepEqual(schema.definitions.hook.properties.parallel, hook.properties.parallel);
+});
 
 test("the schema has the same hooks as the program", () => {
   const known = problem("[hooks.zzzzzz]\n")
@@ -64,6 +71,7 @@ glob = ["*.js", "*.ts"]
 exclude = "dist/**"
 cwd = "web"
 shell = false
+stages_files = true
 [hooks.pre-commit.commands.env]
 A = "1"
 [messages]
@@ -88,6 +96,8 @@ ignore_authors = ["dependabot[bot]"]
   });
 }
 
+const commandWith = (line) => `[[hooks.pre-commit.commands]]\nname = 'a'\nrun = 'a'\n${line}`;
+
 for (const config of [
   "[mesages]",
   "[messages]\nmax_length = '72'",
@@ -98,6 +108,14 @@ for (const config of [
   "[[hooks.pre-commit.commands]]\nname = ''\nrun = 'a'",
   "[[hooks.pre-commit.commands]]\nname = 'a'\nrun = 'a'\nenv = { A = 1 }",
   "[hooks.pre-comit]",
+  "[[hooks.pre-push.commands]]\nname = 'a'\nrun = 'a'\nstages_files = false",
+  "[messages]\ntypes = []",
+  "[messages]\ntypes = ['bug fix']",
+  "[messages]\nmax_length = 0",
+  ...["cwd = '/tmp'", "cwd = '../x'", "cwd = 'a/../..'"].map(commandWith),
+  ...["[]", "''", "' '", "'./*.js'", "'/a.js'", "['*.js', '']"].map((glob) =>
+    commandWith(`glob = ${glob}`),
+  ),
 ]) {
   test(`the schema and the program both reject ${JSON.stringify(config)}`, () => {
     assert.ok(problem(config));

@@ -78,11 +78,20 @@ impl Migration {
             )));
         }
         let mut found = Found::default();
-        for part in [cargo_husky::read(repo)?, husky::read(repo)?] {
+        let has_cargo_husky = cargo_husky::is_used(repo)?;
+        for part in [
+            cargo_husky::read(repo)?,
+            husky::read(repo, has_cargo_husky)?,
+        ] {
             found.commands.extend(part.commands);
             found.edits.extend(part.edits);
             found.notes.extend(part.notes);
             found.steps.extend(part.steps);
+        }
+        if !husky::is_used(repo)? {
+            found.steps.push(
+                "Run `snowhook install --force`. It backs up the hooks from cargo-husky.".into(),
+            );
         }
         if found.commands.is_empty() {
             found.notes.push(format!(
@@ -151,12 +160,17 @@ impl Migration {
 pub fn write_config(repo: &Repo, config: &str) -> Result<()> {
     use std::io::Write as _;
     let path = repo.root.join(FILE_NAME);
-    fs::OpenOptions::new()
+    let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
-        .and_then(|mut file| file.write_all(config.as_bytes()))
-        .map_err(|error| cannot("write", &path, &error))
+        .map_err(|error| cannot("write", &path, &error))?;
+    file.write_all(config.as_bytes()).map_err(|error| {
+        // Half a config would be in the way of the next try.
+        drop(file);
+        let _ = fs::remove_file(&path);
+        cannot("write", &path, &error)
+    })
 }
 
 fn read_text(repo: &Repo, path: &Path) -> Result<String> {

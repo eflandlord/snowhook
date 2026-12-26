@@ -196,3 +196,18 @@ fn cargo_builds_install_the_hooks() {
     assert!(repo.exists(".git/hooks/commit-msg"));
     assert!(!other.exists(".git/hooks/pre-commit"));
 }
+
+#[test]
+fn a_check_that_another_worktree_needs_stays_in_a_shared_hook() {
+    let repo = project();
+    let command = common::shell("commit-msg", "x", "true", "");
+    repo.write("snowhook.toml", &(String::from("[messages]\n") + &command));
+    repo.commit_all("feat: x");
+    install(&place(repo.root.clone()));
+    let before = repo.read(".git/hooks/commit-msg");
+    let linked = repo.home.path().join("linked");
+    repo.git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
+    fs::write(linked.join("snowhook.toml"), command).unwrap();
+    install(&place(linked));
+    assert_eq!(repo.read(".git/hooks/commit-msg"), before);
+}

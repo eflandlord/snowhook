@@ -22,8 +22,9 @@ function findProgram() {
 
 const child = spawn(findProgram(), process.argv.slice(2), { stdio: "inherit" });
 
-// The program stops its commands before it ends, so wait for it. Ctrl+C reaches it directly.
+// The program stops its commands before it ends, so wait for it. Ctrl+C and Ctrl+\ reach it directly.
 process.on("SIGINT", () => {});
+process.on("SIGQUIT", () => {});
 process.on("SIGTERM", () => child.kill("SIGTERM"));
 process.on("SIGHUP", () => child.kill("SIGHUP"));
 

@@ -16,6 +16,15 @@ const MARKER: &str = "# Managed by Snowhook.";
 const FOLDER_NOTE: &str = "# Also looks in: ";
 const CHECKSUM_NOTE: &str = "# Checksum: ";
 
+/// Parts of folders that are on the PATH only for a while: `npx`, `npm run` and `uvx` add them.
+const FOR_A_WHILE: [&str; 5] = [
+    "node_modules/.bin",
+    "/_npx/",
+    "/uv/archive-v",
+    "/uv/environments-v",
+    "/uv/builds-v",
+];
+
 /// Where a package manager puts the program, relative to the folder it was run in.
 const PROGRAMS: [&str; 3] = [
     "node_modules/.bin/snowhook",
@@ -32,6 +41,9 @@ pub enum Action {
     BackedUp(String),
     /// Someone else's hook was left in place, so Snowhook does not run for it.
     Kept,
+    /// Snowhook's hook stays although this config does not have it. Every branch and worktree uses
+    /// the same hooks, and another one may need it.
+    NotInConfig,
     Removed,
     /// The hook was removed and this backup put back.
     Restored(String),
@@ -58,6 +70,30 @@ struct Wanted {
     name: HookName,
     checks_message: bool,
     has_commands: bool,
+}
+
+impl Wanted {
+    /// Also does what the installed script does.
+    fn with_steps_of(&self, script: &str) -> Self {
+        Wanted {
+            name: self.name,
+            checks_message: self.checks_message || script.contains(CHECK_MESSAGE),
+            has_commands: self.has_commands || script.contains(&run_step(self.name)),
+        }
+    }
+}
+
+/// The program that the hooks start.
+pub struct Program {
+    pub path: PathBuf,
+    /// It is on the PATH only in this terminal, so a hook may not find it.
+    pub is_for_a_while: bool,
+}
+
+pub enum NoProgram {
+    /// The value of SNOWHOOK_BIN, which is not a program.
+    WrongSetting(String),
+    NotFound,
 }
 
 /// What Husky left in this clone of a project that does not use it any more.
@@ -148,8 +184,12 @@ impl Plan {
                     let recorded: BTreeSet<String> =
                         recorded_folders(&text).map(str::to_owned).collect();
                     let is_new = |folder| !recorded.contains(folder);
-                    if text != script(wanted, &recorded)
-                        || self.folders.iter().any(is_new) && self.find_program(&recorded).is_err()
+                    let is_lost = || {
+                        self.find_program(&recorded)
+                            .map_or(true, |program| program.is_for_a_while)
+                    };
+                    if text != script(&wanted.with_steps_of(&text), &recorded)
+                        || self.folders.iter().any(is_new) && is_lost()
                     {
                         Flaw::Outdated
                     } else if !is_executable(&self.hooks_dir.join(hook.as_str())) {
@@ -166,31 +206,65 @@ impl Plan {
 
     /// The program the hooks will start, found the way their script does. The error names what
     /// they look for in vain.
-    pub fn program(&self) -> std::result::Result<PathBuf, String> {
+    pub fn program(&self) -> std::result::Result<Program, NoProgram> {
         self.find_program(&self.folders)
     }
 
-    fn find_program(&self, folders: &BTreeSet<String>) -> std::result::Result<PathBuf, String> {
-        let path = std::env::var_os("PATH");
-        if let Some(name) = std::env::var_os("SNOWHOOK_BIN").filter(|name| !name.is_empty()) {
-            return which::which_in(&name, path, &self.repo.root).map_err(|_| {
-                let name = name.to_string_lossy();
-                format!("SNOWHOOK_BIN is set to `{name}`, but there is no program there")
-            });
+    /// Whether Git runs a hook that Snowhook wrote. Nobody asked for one before that.
+    pub fn is_installed(&self) -> Result<bool> {
+        for hook in HookName::ALL {
+            if let Existing::Ours(_) | Existing::Edited = existing(&self.hooks_dir, *hook)? {
+                return Ok(true);
+            }
         }
-        std::iter::once("")
+        Ok(false)
+    }
+
+    fn find_program(&self, folders: &BTreeSet<String>) -> std::result::Result<Program, NoProgram> {
+        let path = std::env::var_os("PATH");
+        let lasting = |path| Program {
+            path,
+            is_for_a_while: false,
+        };
+        if let Some(name) = std::env::var_os("SNOWHOOK_BIN").filter(|name| !name.is_empty()) {
+            return which::which_in(&name, path, &self.repo.root)
+                .map(lasting)
+                .map_err(|_| NoProgram::WrongSetting(name.to_string_lossy().into_owned()));
+        }
+        let in_project = std::iter::once("")
             .chain(folders.iter().map(String::as_str))
             .flat_map(|folder| PROGRAMS.map(|program| self.repo.root.join(folder).join(program)))
-            .find(|program| program.is_file())
-            .or_else(|| which::which_in("snowhook", path, &self.repo.root).ok())
-            .ok_or_else(|| {
-                "the snowhook program is not in node_modules, .venv or on the PATH".into()
-            })
+            .find(|program| program.is_file() && is_executable(program));
+        if let Some(program) = in_project {
+            return Ok(lasting(program));
+        }
+        let path =
+            which::which_in("snowhook", path, &self.repo.root).map_err(|_| NoProgram::NotFound)?;
+        let is_in_venv = std::env::var_os("VIRTUAL_ENV")
+            .is_some_and(|venv| !venv.is_empty() && path.starts_with(venv));
+        let text = path.to_string_lossy().replace('\\', "/");
+        let is_for_a_while = is_in_venv || FOR_A_WHILE.iter().any(|part| text.contains(part));
+        Ok(Program {
+            path,
+            is_for_a_while,
+        })
     }
 
     /// Conflicting hooks are backed up and replaced only when `replace` says so.
     pub fn apply(&self, replace: impl Fn(HookName) -> bool) -> Result<Vec<(HookName, Action)>> {
-        let actions = self.write(replace, true)?;
+        if let Some(old) = &self.old_husky
+            && let Some(hook) = self.conflicts.iter().find(|hook| !replace(**hook))
+        {
+            // Without Husky's setting, Git would run that old hook, and not the project's checks.
+            return Err(Error::new(format!(
+                "Git still looks for hooks in {}, which Husky set. Without that setting it would run your old {hook} hook in {}, \
+                 and not the one from {FILE_NAME}. Nothing was changed.\n\
+                 Let Snowhook replace it, for example with `snowhook install --force`, which backs it up. Or remove it first.",
+                old.hooks_dir.display(),
+                self.hooks_dir.display()
+            )));
+        }
+        let actions = self.write(replace)?;
         if self.old_husky.is_some() {
             // Last, so that there is no moment without hooks.
             let settings = self.repo.hooks_path_settings();
@@ -202,8 +276,7 @@ impl Plan {
         Ok(actions)
     }
 
-    /// Installs what is missing, and removes and replaces nothing. Other worktrees use the same
-    /// hooks folder, and their config may have more hooks than this one.
+    /// Installs what is missing, and replaces nothing.
     pub fn add(&self) -> Result<Vec<(HookName, Action)>> {
         if let Some(old) = &self.old_husky {
             return Err(Error::new(format!(
@@ -211,30 +284,35 @@ impl Plan {
                 old.hooks_dir.display()
             )));
         }
-        self.write(|_| false, false)
+        self.write(|_| false)
     }
 
-    fn write(
-        &self,
-        replace: impl Fn(HookName) -> bool,
-        removes: bool,
-    ) -> Result<Vec<(HookName, Action)>> {
+    /// Other branches and worktrees use the same hooks, and their config may have more than this
+    /// one. So nothing that a hook already does is taken away.
+    fn write(&self, replace: impl Fn(HookName) -> bool) -> Result<Vec<(HookName, Action)>> {
         fs::create_dir_all(&self.hooks_dir)
             .map_err(|error| cannot("create", &self.hooks_dir, &error))?;
         let _lock = lock(&self.repo)?;
+        self.check_links(&replace)?;
         let mut actions = Vec::new();
         for hook in HookName::ALL {
             let existing = existing(&self.hooks_dir, *hook)?;
             let Some(wanted) = self.wanted.iter().find(|wanted| wanted.name == *hook) else {
-                if removes {
-                    let action = remove(&self.hooks_dir, *hook, existing)?;
-                    actions.extend(action.map(|action| (*hook, action)));
+                if let Existing::Ours(_) | Existing::Edited = existing {
+                    actions.push((*hook, Action::NotInConfig));
                 }
                 continue;
             };
-            let script = script(wanted, &self.folders);
+            let script = match &existing {
+                Existing::Ours(current) => script(&wanted.with_steps_of(current), &self.folders),
+                _ => script(wanted, &self.folders),
+            };
             let action = match existing {
-                Existing::Ours(current) if current == script => Action::UpToDate,
+                Existing::Ours(current)
+                    if current == script && is_executable(&self.hooks_dir.join(hook.as_str())) =>
+                {
+                    Action::UpToDate
+                }
                 Existing::Foreign | Existing::Edited if !replace(*hook) => Action::Kept,
                 Existing::Foreign | Existing::Edited => {
                     Action::BackedUp(replace_with_backup(&self.hooks_dir, *hook, &script)?)
@@ -247,6 +325,41 @@ impl Plan {
             actions.push((*hook, action));
         }
         Ok(actions)
+    }
+
+    /// Fails when a hook that stays is a link to one that changes. It would then run Snowhook's
+    /// script for the other hook, and no longer what it runs now.
+    fn check_links(&self, replace: &impl Fn(HookName) -> bool) -> Result<()> {
+        let is_wanted = |name: HookName| self.wanted.iter().any(|wanted| wanted.name == name);
+        let folder = resolve(&self.hooks_dir);
+        for link in HookName::ALL {
+            let Ok(target) = fs::read_link(self.hooks_dir.join(link.as_str())) else {
+                continue;
+            };
+            let target = self.hooks_dir.join(target);
+            let is_here = target
+                .parent()
+                .is_some_and(|parent| resolve(parent) == folder);
+            let target = HookName::ALL
+                .iter()
+                .find(|hook| is_here && target.file_name() == Some(hook.as_str().as_ref()));
+            let Some(target) = target.filter(|target| is_wanted(**target)) else {
+                continue;
+            };
+            let changes = match existing(&self.hooks_dir, *target)? {
+                Existing::Missing => true,
+                Existing::Ours(_) => false,
+                Existing::Foreign | Existing::Edited => replace(*target),
+            };
+            if changes && !(is_wanted(*link) && replace(*link)) {
+                return Err(Error::new(format!(
+                    "your {link} hook is a link to {target}, which Snowhook would write, so {link} would stop doing what it does now. Nothing was changed.\n\
+                     Replace {} with a copy of the script, and install again.",
+                    self.hooks_dir.join(link.as_str()).display()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -296,6 +409,10 @@ fn existing(hooks_dir: &Path, hook: HookName) -> Result<Existing> {
     if !is_present(&path) {
         return Ok(Existing::Missing);
     }
+    // Snowhook writes files. A link is someone's, even when it leads to one of them.
+    if path.is_symlink() {
+        return Ok(Existing::Foreign);
+    }
     match fs::read(&path) {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -309,9 +426,10 @@ fn existing(hooks_dir: &Path, hook: HookName) -> Result<Existing> {
                 },
             )
         }
-        // A folder or a broken symlink is still someone's.
+        // A folder is still someone's.
         Err(_) if path.is_dir() => Ok(Existing::Foreign),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Existing::Foreign),
+        // Another install is replacing it at this moment.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Existing::Missing),
         Err(error) => Err(cannot("read", &path, &error)),
     }
 }
@@ -515,10 +633,17 @@ fn uncalled_scripts(repo: &Repo, config: &Config, folder: &Path) -> Vec<String> 
     let commands = config.hooks.values().flat_map(|hook| &hook.commands);
     let commands: Vec<_> = commands.map(|command| command.run.text()).collect();
     let is_called = |path: &str| commands.iter().any(|command| command.contains(path));
+    // Before version 9 Git ran the scripts itself, so every hook of Git worked.
+    let others: &[&str] = if folder.join("_/h").is_file() {
+        &[]
+    } else {
+        &husky::OTHER_HOOKS
+    };
     let folder = folder.strip_prefix(&repo.root).unwrap_or(folder);
-    HookName::ALL
-        .iter()
-        .map(|hook| folder.join(hook.as_str()))
+    let names = HookName::ALL.iter().map(|hook| hook.as_str());
+    names
+        .chain(others.iter().copied())
+        .map(|hook| folder.join(hook))
         .filter(|path| repo.root.join(path).is_file())
         .map(|path| path.to_string_lossy().replace('\\', "/"))
         .filter(|path| !is_called(path))
@@ -632,11 +757,17 @@ fn recorded_folders(script: &str) -> impl Iterator<Item = &str> {
         .filter_map(|line| line.strip_prefix(FOLDER_NOTE))
 }
 
+const CHECK_MESSAGE: &str = "\"$bin\" commit-msg --hook \"$1\"";
+
+fn run_step(hook: HookName) -> String {
+    format!("exec \"$bin\" run {hook} -- \"$@\"\n")
+}
+
 fn script(hook: &Wanted, folders: &BTreeSet<String>) -> String {
-    let run = format!("exec \"$bin\" run {} -- \"$@\"\n", hook.name);
+    let run = run_step(hook.name);
     let steps = match (hook.checks_message, hook.has_commands) {
-        (true, true) => format!("\"$bin\" commit-msg --hook \"$1\" || exit $?\n{run}"),
-        (true, false) => "exec \"$bin\" commit-msg --hook \"$1\"\n".into(),
+        (true, true) => format!("{CHECK_MESSAGE} || exit $?\n{run}"),
+        (true, false) => format!("exec {CHECK_MESSAGE}\n"),
         (false, _) => run,
     };
     let notes: String = folders

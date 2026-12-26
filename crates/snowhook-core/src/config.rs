@@ -167,10 +167,12 @@ impl FileFilter {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Messages {
+    #[serde(deserialize_with = "message_types")]
     pub types: Vec<String>,
     /// Empty means any scope.
     pub scopes: Vec<String>,
     pub require_scope: bool,
+    #[serde(deserialize_with = "max_length")]
     pub max_length: usize,
     pub forbid_capital: bool,
     pub forbid_full_stop: bool,
@@ -189,6 +191,32 @@ impl Default for Messages {
             forbid_capital: false,
             forbid_full_stop: false,
         }
+    }
+}
+
+fn message_types<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    let types = Vec::<String>::deserialize(deserializer)?;
+    let fits = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    if types.is_empty() {
+        return Err(de::Error::custom("`types` needs at least one type"));
+    }
+    match types
+        .iter()
+        .find(|kind| kind.is_empty() || !kind.chars().all(fits))
+    {
+        Some(kind) => Err(de::Error::custom(format!(
+            "`{kind}` cannot be a type. Use letters, digits, `-` and `_`"
+        ))),
+        None => Ok(types),
+    }
+}
+
+fn max_length<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<usize, D::Error> {
+    match usize::deserialize(deserializer)? {
+        0 => Err(de::Error::custom("`max_length` must be at least 1")),
+        length => Ok(length),
     }
 }
 
@@ -354,6 +382,14 @@ impl Source<'_> {
         }
         let run = parse_script(raw.run.get_ref(), raw.shell)
             .map_err(|message| self.error(raw.run.span(), &message))?;
+        if let Some(globs) = raw
+            .glob
+            .as_ref()
+            .filter(|globs| globs.get_ref().0.is_empty())
+        {
+            let message = "`glob` has no pattern, so the command would never run";
+            return Err(self.error(globs.span(), message));
+        }
         let glob = raw.glob.map(|globs| self.glob_set(&globs)).transpose()?;
         let exclude = match raw.exclude {
             Some(globs) => self.glob_set(&globs)?,
@@ -373,6 +409,16 @@ impl Source<'_> {
     fn glob_set(&self, globs: &Spanned<Globs>) -> Result<GlobSet> {
         let mut set = GlobSetBuilder::new();
         for glob in &globs.get_ref().0 {
+            // These are fine as globs, but no file name has this form.
+            if glob.trim().is_empty() {
+                return Err(self.error(globs.span(), "one of these patterns is empty"));
+            }
+            if let Some(start) = ["./", "/"].iter().find(|start| glob.starts_with(**start)) {
+                let message = format!(
+                    "the pattern `{glob}` must not start with `{start}`. It is already relative to the root, or to `cwd`"
+                );
+                return Err(self.error(globs.span(), &message));
+            }
             let parsed = GlobBuilder::new(glob)
                 .literal_separator(true)
                 .build()

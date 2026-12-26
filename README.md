@@ -43,6 +43,10 @@ npm run prepare
 
 From then on, `npm install` sets up the hooks for everyone who clones the repository. pnpm works the same way.
 
+`npm pkg set` replaces a `prepare` script that you already have. In that case, add `&& snowhook install` to the end of yours instead.
+
+`npm ci --omit=dev` leaves Snowhook out but still runs `prepare`, which then fails. If you install that way, such as in a Docker image, use `snowhook install || true` as the script.
+
 ### See it work
 
 `snowhook init` writes a `snowhook.toml` with the tools your project already uses, and turns on the commit message check. Try a message that breaks the rules:
@@ -81,7 +85,9 @@ run = "cargo test"
 types = ["feat", "fix", "docs", "refactor", "perf", "test", "build", "ci", "chore", "revert"]
 ```
 
-A command is skipped when no changed file matches its `glob`. After you add or remove a hook, run `snowhook install` again. Changes to the commands of a hook need nothing.
+A command is skipped when no changed file matches its `glob`. A `*` stays in one folder, so `*.rs` finds only files in the root and `**/*.rs` finds them everywhere.
+
+After you add a hook, run `snowhook install` again. Changes to the commands of a hook need nothing. A hook that you take out of `snowhook.toml` stays installed and only says that it was skipped, because another branch may still need it. `snowhook uninstall` removes every hook.
 
 [Configuration](docs/configuration.md) lists every setting.
 

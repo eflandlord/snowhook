@@ -81,6 +81,10 @@ fn names_each_format_problem_and_shows_a_correction() {
         ),
         ("fxi: stop crash", "unknown-type", Some("fix: stop crash")),
         ("zebra: stop crash", "unknown-type", None),
+        // One letter more or less can be another word.
+        ("cli: stop crash", "unknown-type", None),
+        ("core: stop crash", "unknown-type", None),
+        ("rest: stop crash", "unknown-type", None),
         ("feat:add login", "missing-space", Some("feat: add login")),
         (
             "feat : add login",
@@ -129,7 +133,8 @@ fn scopes_are_limited_only_when_listed() {
         names(&check_title("feat(API): x", &rules)),
         ["unknown-scope"]
     );
-    let checked = check_title("feat(apii): x", &rules);
+    assert_eq!(check_title("feat(gui): x", &rules).suggestion, None);
+    let checked = check_title("feat(aip): x", &rules);
     assert_eq!(names(&checked), ["unknown-scope"]);
     assert!(checked.problems[0].message.contains("api, ui"));
     assert_eq!(checked.suggestion.as_deref(), Some("feat(api): x"));
@@ -336,4 +341,66 @@ fn lines_with_a_hash_count_when_git_keeps_them() {
     );
     assert_eq!(check("feat: x\n#12 is the issue"), ["missing-blank-line"]);
     assert_eq!(check("feat: x\n\n## Summary\ntext"), [""; 0]);
+}
+
+#[test]
+fn a_breaking_mark_before_the_scope_is_moved_and_never_lost() {
+    let checked = title("feat!(api): drop v1");
+    assert_eq!(names(&checked), ["misplaced-mark"]);
+    assert_eq!(checked.suggestion.as_deref(), Some("feat(api)!: drop v1"));
+    assert!(checked.breaking);
+    for text in ["feat!!: x", "feat! drop v1", "feat;x: y"] {
+        assert_eq!(title(text).suggestion, None, "{text}");
+    }
+}
+
+#[test]
+fn only_what_git_writes_counts_as_a_merge() {
+    for text in [
+        "Merge duplicate code into helpers",
+        "Merge duplicate code into helpers (#12)",
+        "Merge add into main",
+    ] {
+        assert_eq!(names(&commit(text)), ["missing-type"], "{text}");
+    }
+}
+
+#[test]
+fn a_merge_of_a_path_or_an_address_passes() {
+    for text in [
+        "Merge ../up into main",
+        "Merge /srv/up.git into main",
+        "Merge git@example.com:up.git into main",
+    ] {
+        assert_eq!(names(&commit(text)), [""; 0], "{text}");
+    }
+}
+
+#[test]
+fn every_pr_number_at_the_end_is_left_out_of_the_length() {
+    let exact = format!("feat: {}", "a".repeat(66));
+    assert_eq!(names(&title(&format!("{exact} (#5) (#9)"))), [""; 0]);
+}
+
+#[test]
+fn a_suggestion_keeps_names_and_words() {
+    for (text, suggestion) in [
+        ("GitHub login fails", "feat: GitHub login fails"),
+        ("APIs return 500", "feat: APIs return 500"),
+        ("Feature flags for login", "feat: feature flags for login"),
+        ("Tests for login", "test: tests for login"),
+        ("Fixes the crash", "fix: the crash"),
+    ] {
+        assert_eq!(title(text).suggestion.as_deref(), Some(suggestion));
+    }
+    let strict = rules(|rules| rules.forbid_capital = true);
+    for text in ["feat: GitHub login", "GitHub login fails"] {
+        assert_eq!(check_title(text, &strict).suggestion, None, "{text}");
+    }
+}
+
+#[test]
+fn a_fixup_title_never_suggests_control_characters() {
+    assert_eq!(title("fixup! feat: a\u{1b}]0;evil\u{7}b").suggestion, None);
+    assert_eq!(title("fixup! feat: a\n# heading").suggestion, None);
 }

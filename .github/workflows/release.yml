@@ -42,7 +42,14 @@ jobs:
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "snowhook").version')
           echo "version=$version" >>"$GITHUB_OUTPUT"
-          grep -qF "default: \"$version\"" action/action.yml || { echo "::error::action/action.yml has another version than $version"; exit 1; }
+          # npm would make a version such as 1.2.3-rc.1 the one that everybody gets.
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$version is not a version such as 1.2.3"; exit 1; }
+          has() { grep -qF "$1" "$2" || { echo "::error::$2 has another version than $version"; exit 1; }; }
+          has "default: \"$version\"" action/action.yml
+          has "snowhook-core = { version = \"$version\"" crates/snowhook/Cargo.toml
+          has "snowhook-core = { version = \"$version\"" crates/snowhook-auto/Cargo.toml
+          has "snowhook-auto = \"${version%.*}\"" crates/snowhook-auto/README.md
+          cargo metadata --locked --format-version 1 >/dev/null || { echo "::error::Cargo.lock has another version than $version"; exit 1; }
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has $version"
             exit 1
@@ -193,7 +200,9 @@ jobs:
             if cargo info --registry crates-io "$crate@$VERSION" >/dev/null 2>&1; then
               echo "$crate $VERSION is already published"
             else
-              cargo publish --locked --package "$crate"
+              # The `package` job built the same crates. Building here would run other people's code
+              # next to the token.
+              cargo publish --locked --no-verify --package "$crate"
             fi
           done
 

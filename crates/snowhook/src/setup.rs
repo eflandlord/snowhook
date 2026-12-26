@@ -24,7 +24,7 @@ pub fn init() -> Result<bool> {
     }
     if repo.root.join("package.json").exists() {
         println!(
-            "To install the hooks for everyone, add \"prepare\": \"snowhook install\" to the scripts in package.json."
+            "To install the hooks for everyone, let the script \"prepare\" in package.json run `snowhook install`."
         );
     }
     Ok(true)
@@ -61,13 +61,8 @@ pub fn migrate(write: bool) -> Result<bool> {
         println!("Nothing was changed. Run `snowhook migrate --write` to do all of this.");
         return Ok(true);
     }
-    let mut steps = migration.steps;
-    if !steps.iter().any(|step| step.contains("snowhook install")) {
-        steps
-            .push("Run `snowhook install --force`. It backs up the hooks from cargo-husky.".into());
-    }
     println!("What is left to do:");
-    for (index, step) in steps.iter().enumerate() {
+    for (index, step) in migration.steps.iter().enumerate() {
         println!("  {}. {step}", index + 1);
     }
     Ok(true)

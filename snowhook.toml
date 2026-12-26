@@ -1,4 +1,4 @@
-# Snowhook checks its own repository. Run `snowhook install` after adding or removing a hook.
+# Snowhook checks its own repository. Run `snowhook install` after adding a hook.
 
 [[hooks.pre-commit.commands]]
 name = "rustfmt"

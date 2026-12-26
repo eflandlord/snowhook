@@ -44,9 +44,17 @@ impl Progress {
 
     pub fn on_event(&mut self, event: Event) {
         match event {
-            Event::PartlyStaged(files) => {
+            Event::PartlyStaged {
+                files,
+                may_be_added,
+            } => {
+                let commit = if may_be_added {
+                    "a command with `stages_files` may add them to the commit"
+                } else {
+                    "the commit will not include them"
+                };
                 eprintln!(
-                    "{YELLOW}warning{YELLOW:#}: these files also have unstaged edits. The checks see those edits, but the commit will not include them:"
+                    "{YELLOW}warning{YELLOW:#}: these files also have unstaged edits. The checks see those edits, but {commit}:"
                 );
                 eprintln!("{}", list(files));
             }

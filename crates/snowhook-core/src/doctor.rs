@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::config::{Config, FILE_NAME};
 use crate::error::Result;
 use crate::git::Repo;
-use crate::install::{Flaw, Plan};
+use crate::install::{Flaw, NoProgram, Plan};
 use crate::{migrate, runner};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +64,7 @@ pub fn diagnose(repo: &Repo, dir: &Path, version: &str) -> Result<Vec<Finding>> 
     match Plan::new(repo, &config, dir) {
         Ok(plan) => {
             doctor.check_hooks(&plan)?;
-            doctor.check_program(&plan, version);
+            doctor.check_program(&plan, version)?;
         }
         Err(error) => doctor.add(Level::Problem, error.to_string(), None),
     }
@@ -110,7 +110,16 @@ impl Doctor {
             self.problem(message, "Run `snowhook install` to remove that setting.");
             return Ok(());
         }
-        let flaws = plan.flaws()?;
+        let mut flaws = plan.flaws()?;
+        flaws.retain(|(hook, flaw)| {
+            if *flaw == Flaw::Leftover {
+                self.note(
+                    format!("{hook} is installed, but this {FILE_NAME} does not have it"),
+                    Some("Another branch may need it. If none does, run `snowhook uninstall`, then `snowhook install`."),
+                );
+            }
+            *flaw != Flaw::Leftover
+        });
         if flaws.is_empty() {
             self.good(format!(
                 "the hooks in {} are up to date",
@@ -131,26 +140,49 @@ impl Doctor {
                     force,
                 ),
                 Flaw::Edited => ("was edited after Snowhook installed it", force),
-                Flaw::NotExecutable => (
-                    "is not executable, so Git skips it",
-                    "Run `snowhook uninstall`, then `snowhook install`.",
-                ),
-                Flaw::Leftover => ("is installed, but is no longer in the config", install),
+                Flaw::NotExecutable => ("is not executable, so Git skips it", install),
+                Flaw::Leftover => continue,
             };
             self.problem(format!("{hook} {message}"), fix);
         }
         Ok(())
     }
 
-    fn check_program(&mut self, plan: &Plan, version: &str) {
-        let program = match plan.program() {
-            Ok(program) => program,
-            Err(error) => {
-                let fix = "Install it with `npm install -D snowhook`, `uv add --dev snowhook` or `cargo install snowhook`.";
-                return self.problem(format!("the hooks cannot start: {error}"), fix);
+    fn check_program(&mut self, plan: &Plan, version: &str) -> Result<()> {
+        let found = match plan.program() {
+            Ok(found) => found,
+            Err(NoProgram::WrongSetting(name)) => {
+                let message = format!(
+                    "the hooks cannot start: SNOWHOOK_BIN is set to `{name}`, but there is no program there"
+                );
+                self.problem(
+                    message,
+                    "Correct SNOWHOOK_BIN, or remove it from your environment.",
+                );
+                return Ok(());
+            }
+            Err(NoProgram::NotFound) => {
+                self.problem(
+                    "the hooks cannot start: the snowhook program is not in node_modules, .venv or on the PATH",
+                    "Install it with `npm install -D snowhook`, `uv add --dev snowhook` or `cargo install snowhook`.",
+                );
+                return Ok(());
             }
         };
+        let program = found.path;
         let shown = program.display();
+        if found.is_for_a_while {
+            self.note(
+                format!("{shown} is on the PATH only in this terminal, so hooks may not find it elsewhere"),
+                Some("Install Snowhook in the project or for your user, or set SNOWHOOK_BIN to a program that stays."),
+            );
+        }
+        // The project's own files choose this program, so do not start it in a clone that someone
+        // only looks at.
+        if !plan.is_installed()? {
+            self.good(format!("the hooks will use {shown}"));
+            return Ok(());
+        }
         // npm puts a script for `sh` and one for Windows next to each other. The hook uses the first.
         let for_windows = program.with_extension("cmd");
         let start = if cfg!(windows) && program.extension().is_none() && for_windows.is_file() {
@@ -165,7 +197,8 @@ impl Doctor {
         let output = output.ok().filter(|output| output.status.success());
         let Some(output) = output else {
             let message = format!("the hooks use {shown}, which does not start");
-            return self.problem(message, "Install Snowhook again.");
+            self.problem(message, "Install Snowhook again.");
+            return Ok(());
         };
         let found = String::from_utf8_lossy(&output.stdout);
         let found = found.trim().trim_start_matches("snowhook ");
@@ -176,19 +209,28 @@ impl Doctor {
                 format!("the hooks use version {found} in {shown}, and this is {version}");
             self.note(message, None);
         }
+        Ok(())
     }
 
     fn check_commands(&mut self, repo: &Repo, config: &Config) {
         let mut missing = false;
         for (hook, settings) in &config.hooks {
             for command in &settings.commands {
+                let cwd = Path::new(command.cwd.as_deref().unwrap_or(""));
+                let has_folder = repo.root.join(cwd).is_dir();
+                if !has_folder && repo.tracks_folder(cwd) {
+                    // A sparse checkout left it out, so the command has nothing to do here.
+                    continue;
+                }
                 if let Err(reason) = runner::check_program(repo, command) {
                     missing = true;
                     let message = format!("`{}` in {hook} cannot run: {reason}", command.name);
-                    self.problem(
-                        message,
-                        &format!("Install it, or change `run` in {FILE_NAME}."),
-                    );
+                    let fix = if has_folder {
+                        format!("Install it, or change `run` in {FILE_NAME}.")
+                    } else {
+                        format!("Create that folder, or change `cwd` in {FILE_NAME}.")
+                    };
+                    self.problem(message, &fix);
                 }
             }
         }
@@ -202,7 +244,11 @@ impl Doctor {
         if !repo.has_remote() {
             return;
         }
-        let Some(settings) = squash_settings(repo) else {
+        let settings = squash_settings(repo);
+        if settings.is_none() && !repo.has_github_remote() {
+            return;
+        }
+        let Some(settings) = settings else {
             let fix =
                 "This needs GitHub's `gh` program, signed in with write access to the repository.";
             return self.note(
